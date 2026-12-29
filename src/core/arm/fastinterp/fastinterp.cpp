@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "common/atomic_ops.h"
+#include "common/handheld_trace.h"
 #include "common/logging/log.h"
 #include "core/arm/dynarmic/arm_tick_counts.h"
 #include "core/arm/fastinterp/fastinterp.h"
@@ -65,6 +66,7 @@ void ARM_FastInterp::LogUnhandledInstruction(u32 pc) {
 }
 
 void ARM_FastInterp::Run() {
+    HANDHELD_SCOPE("Azahar/FastInterp run");
     halted_ = false;
 
     // Run until the timer slice is exhausted, flushing ticks to the timer per block so the
@@ -93,6 +95,7 @@ void ARM_FastInterp::Run() {
             cache_hit = false; // Cached block is for wrong mode, re-decode
         }
         if (!cache_hit) {
+            HANDHELD_SCOPE("Azahar/FastInterp decode");
             DecodeBlockInto(block, pc);
         }
 
@@ -1011,6 +1014,7 @@ void ARM_FastInterp::ClearInstructionCache() {
 }
 
 void ARM_FastInterp::InvalidateCacheRange(u32 start_address, std::size_t length) {
+    HANDHELD_SCOPE("Azahar/FastInterp invalidate");
     cache_.InvalidateRange(start_address, static_cast<u32>(length));
 }
 

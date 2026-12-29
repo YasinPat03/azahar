@@ -5,14 +5,25 @@
 #include <array>
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include "audio_core/codec.h"
 #include "audio_core/interpolate.h"
 #include "audio_core/polyphase_tables.h"
+#include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/arm/fastinterp/fastinterp_cache.h"
 #include "core/core_timing.h"
+#include "core/frontend/framebuffer_layout.h"
+#include "video_core/pica/regs_internal.h"
+#include "video_core/shader/generator/pica_fs_config.h"
 #include "video_core/texture/etc1.h"
+
+#ifdef ENABLE_VULKAN
+#include <spirv-tools/libspirv.hpp>
+#include "video_core/shader/generator/spv_fs_shader_gen.h"
+#endif
 
 TEST_CASE("FastInterp invalidation includes blocks starting on an earlier page", "[core]") {
     auto cache = std::make_unique<Core::FastInterp::BlockCache>();
@@ -127,4 +138,160 @@ TEST_CASE("ETC1 endpoint lookup respects flip, selectors and signed deltas", "[v
             REQUIRE(SampleETC1Subtile(0xf000000100000000ULL, x, y).x == (y < 2 ? 255 : 2));
         }
     }
+}
+
+TEST_CASE("Secondary fit, touch boundaries and swaps are independent", "[handheld]") {
+    auto& settings = Settings::values;
+    const auto mode = settings.secondary_display_layout.GetValue();
+    const auto fit = settings.secondary_screen_fit.GetValue();
+    const auto swap = settings.swap_screen.GetValue();
+    const auto upright = settings.upright_screen.GetValue();
+    const auto render_3d = settings.render_3d.GetValue();
+    SCOPE_EXIT({
+        settings.secondary_display_layout.SetValue(mode);
+        settings.secondary_screen_fit.SetValue(fit);
+        settings.swap_screen.SetValue(swap);
+        settings.upright_screen.SetValue(upright);
+        settings.render_3d.SetValue(render_3d);
+    });
+    // Android defaults to side by side, which EmuWindow turns off for displays without 3D.
+    settings.render_3d.SetValue(Settings::StereoRenderOption::Off);
+    settings.secondary_display_layout.SetValue(
+        Settings::SecondaryDisplayLayout::OppositeScreenOnly);
+    settings.swap_screen.SetValue(false);
+    settings.upright_screen.SetValue(false);
+    settings.secondary_screen_fit.SetValue(2);
+    auto layout = Layout::AndroidSecondaryLayout(1000, 730);
+    CHECK(layout.bottom_screen.GetWidth() == 960);
+    CHECK(layout.bottom_screen.GetHeight() == 720);
+    CHECK_FALSE(layout.IsWithinTouchscreen(19, 5));
+    CHECK_FALSE(layout.IsWithinTouchscreen(20, 4));
+    for (int fit_mode = 0; fit_mode <= 7; ++fit_mode) {
+        settings.secondary_screen_fit.SetValue(fit_mode);
+        for (bool rotated : {false, true}) {
+            settings.upright_screen.SetValue(rotated);
+            layout = Layout::AndroidSecondaryLayout(1000, 730);
+            const auto& r = layout.bottom_screen;
+            CHECK(layout.IsWithinTouchscreen(r.left, r.top));
+            CHECK(layout.IsWithinTouchscreen(r.right - 1, r.top));
+            CHECK(layout.IsWithinTouchscreen(r.left, r.bottom - 1));
+            CHECK(layout.IsWithinTouchscreen(r.right - 1, r.bottom - 1));
+            CHECK(layout.IsWithinTouchscreen(500, 365));
+            CHECK_FALSE(layout.IsWithinTouchscreen(r.right, r.top));
+            CHECK_FALSE(layout.IsWithinTouchscreen(r.left, r.bottom));
+        }
+    }
+    settings.swap_screen.SetValue(true);
+    layout = Layout::AndroidSecondaryLayout(1000, 730);
+    CHECK(layout.top_screen_enabled);
+    CHECK_FALSE(layout.IsWithinTouchscreen(500, 365));
+}
+
+TEST_CASE("The default layout shows one screen per display only when it would repeat one",
+          "[handheld]") {
+    using Settings::LayoutOption;
+    using Settings::SecondaryDisplayLayout;
+    auto& settings = Settings::values;
+    const auto mode = settings.secondary_display_layout.GetValue();
+    const auto enabled = settings.one_screen_per_display.GetValue();
+    SCOPE_EXIT({
+        settings.secondary_display_layout.SetValue(mode);
+        settings.one_screen_per_display.SetValue(enabled);
+    });
+    settings.one_screen_per_display.SetValue(true);
+    settings.secondary_display_layout.SetValue(SecondaryDisplayLayout::OppositeScreenOnly);
+    CHECK(Layout::AndroidPrimaryLayoutOption(LayoutOption::LargeScreen, true) ==
+          LayoutOption::SingleScreen);
+    // Without a second display both screens have to stay on the first one.
+    CHECK(Layout::AndroidPrimaryLayoutOption(LayoutOption::LargeScreen, false) ==
+          LayoutOption::LargeScreen);
+    // Layouts the user picked are never replaced.
+    for (const auto chosen : {LayoutOption::Default, LayoutOption::SingleScreen,
+                              LayoutOption::SideScreen, LayoutOption::CustomLayout}) {
+        CHECK(Layout::AndroidPrimaryLayoutOption(chosen, true) == chosen);
+    }
+    // The second display is not showing the opposite screen, so nothing is repeated.
+    settings.secondary_display_layout.SetValue(SecondaryDisplayLayout::SideBySide);
+    CHECK(Layout::AndroidPrimaryLayoutOption(LayoutOption::LargeScreen, true) ==
+          LayoutOption::LargeScreen);
+    settings.secondary_display_layout.SetValue(SecondaryDisplayLayout::OppositeScreenOnly);
+    settings.one_screen_per_display.SetValue(false);
+    CHECK(Layout::AndroidPrimaryLayoutOption(LayoutOption::LargeScreen, true) ==
+          LayoutOption::LargeScreen);
+}
+
+#ifdef ENABLE_VULKAN
+TEST_CASE("Fragment shaders only write the depth when the depth map changes it", "[video_core]") {
+    using Pica::RasterizerRegs;
+    using Pica::TexturingRegs;
+
+    constexpr u32 MinusOne = 0xbf0000; // float24
+    constexpr u32 ExecutionModeOp = 16;
+    constexpr u32 DepthReplacing = 12;
+    Pica::Shader::Profile profile{};
+    profile.is_vulkan = true;
+
+    const auto regs = std::make_unique<Pica::RegsInternal>();
+    auto& rasterizer = regs->rasterizer;
+    rasterizer.depthmap_enable.Assign(RasterizerRegs::DepthBuffering::ZBuffering);
+    rasterizer.viewport_depth_range.Assign(MinusOne);
+    rasterizer.viewport_depth_near_plane.Assign(0);
+
+    const auto writes_depth = [&] {
+        const Pica::Shader::FSConfig config{*regs};
+        const auto code = Pica::Shader::Generator::SPIRV::GenerateFragmentShader(config, profile);
+        spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_1};
+        std::string message;
+        tools.SetMessageConsumer([&](spv_message_level_t, const char*, const spv_position_t&,
+                                     const char* text) { message += text; });
+        INFO(message);
+        REQUIRE(tools.Validate(code));
+        for (std::size_t i = 5; i < code.size(); i += code[i] >> 16) {
+            if ((code[i] & 0xffff) == ExecutionModeOp && code[i + 2] == DepthReplacing) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // The fog reads the depth, whether it is written or not
+    for (const auto fog : {TexturingRegs::FogMode::None, TexturingRegs::FogMode::Fog}) {
+        regs->texturing.fog_mode.Assign(fog);
+        REQUIRE_FALSE(writes_depth());
+
+        rasterizer.viewport_depth_near_plane.Assign(1);
+        REQUIRE(writes_depth());
+        rasterizer.viewport_depth_near_plane.Assign(0);
+
+        rasterizer.viewport_depth_range.Assign(MinusOne + 1);
+        REQUIRE(writes_depth());
+        rasterizer.viewport_depth_range.Assign(MinusOne);
+
+        rasterizer.depthmap_enable.Assign(RasterizerRegs::DepthBuffering::WBuffering);
+        REQUIRE(writes_depth());
+        rasterizer.depthmap_enable.Assign(RasterizerRegs::DepthBuffering::ZBuffering);
+
+        profile.has_minus_one_to_one_range = true;
+        REQUIRE(writes_depth());
+        profile.has_minus_one_to_one_range = false;
+    }
+}
+#endif
+
+TEST_CASE("Only Vulkan leaves the scissor box to the scissor of the draw", "[video_core]") {
+    using ScissorMode = Pica::RasterizerRegs::ScissorMode;
+
+    const auto regs = std::make_unique<Pica::RegsInternal>();
+    const auto shader_mode = [&](ScissorMode mode, bool is_vulkan) {
+        regs->rasterizer.scissor_test.mode.Assign(mode);
+        Pica::Shader::Profile profile{};
+        profile.is_vulkan = is_vulkan;
+        Pica::Shader::FramebufferConfig config{*regs};
+        config.ApplyProfile(profile);
+        return config.scissor_test_mode.Value();
+    };
+    REQUIRE(shader_mode(ScissorMode::Include, true) == ScissorMode::Disabled);
+    REQUIRE(shader_mode(ScissorMode::Exclude, true) == ScissorMode::Exclude);
+    REQUIRE(shader_mode(ScissorMode::Include, false) == ScissorMode::Include);
+    REQUIRE(shader_mode(ScissorMode::Exclude, false) == ScissorMode::Exclude);
 }

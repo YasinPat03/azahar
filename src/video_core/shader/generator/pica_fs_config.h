@@ -81,6 +81,9 @@ struct FramebufferConfig {
         /// Color buffer format, only stored for the titles that need the accurate color truncation
         BitField<12, 3, Pica::FramebufferRegs::ColorFormat> color_format;
         BitField<15, 1, u32> truncate_color;
+        /// The depth map leaves the depth of the rasterizer unchanged, so the shader does not have
+        /// to write it. Zero always works, configurations cached before this existed stay valid.
+        BitField<16, 1, u32> is_depth_unmodified;
     };
     BlendConfig requested_rgb_blend{};
     BlendConfig requested_alpha_blend{};

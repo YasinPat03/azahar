@@ -6,6 +6,7 @@
 #include <optional>
 #include <fmt/format.h>
 
+#include "common/handheld_trace.h"
 #include "common/hash.h"
 #include "common/settings.h"
 #include "common/vector_math.h"
@@ -928,6 +929,7 @@ void BlitHelper::ResolveTexture(Surface& surface) {
 }
 
 void BlitHelper::BlitMultisample(Surface& surface, const VideoCore::TextureBlit& blit) {
+    HANDHELD_SCOPE("Azahar/VK multisample blit");
     if (surface.sample_count == 1) {
         LOG_ERROR(Render_Vulkan, "Unable to do a multisample blit on a non-multisample surface");
         return;

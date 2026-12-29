@@ -1151,4 +1151,11 @@
     <string name="update_check_channel_stable">Stable</string>
     <string name="update_check_channel_prerelease">Prerelease</string>
 
+    <string name="one_screen_per_display">One screen per display</string>
+    <string name="one_screen_per_display_description">While the secondary display shows the opposite screen, fill this display with a single screen instead of showing both. Applies when the landscape layout is Large Screen.</string>
+    <string name="secondary_screen_fit">Secondary screen scaling</string>
+    <string name="secondary_screen_fit_description">Applies to top, bottom and opposite screen layouts. Integer scaling uses the largest whole multiple that fits.</string>
+    <string name="secondary_fit_inherit">Use primary settings</string>
+    <string name="secondary_fit_native">Fit original aspect ratio</string>
+    <string name="secondary_fit_integer">Integer scaling</string>
 </resources>

@@ -28,23 +28,27 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
 
         private var sharedVd: VirtualDisplay? = null
 
+        // Presentations from successive activities can overlap during recreation.
+        private var surfaceOwner: SecondaryDisplayPresentation? = null
+
         // stores how many references we have to the sharedVD to avoid
         // tearing it down if another copy of SecondaryDisplayManager is talking to it
         private var refCount = 0
 
         @Synchronized
         fun getOrCreateVirtualDisplay(displayManager: DisplayManager): VirtualDisplay =
-            sharedVd ?: displayManager.createVirtualDisplay(
+            (sharedVd ?: createHiddenDisplay(displayManager).also { sharedVd = it })
+                .also { refCount++ }
+
+        private fun createHiddenDisplay(displayManager: DisplayManager): VirtualDisplay =
+            displayManager.createVirtualDisplay(
                 "HiddenDisplay",
                 64,
                 64,
                 160,
                 null,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION
-            ).also {
-                sharedVd = it
-                refCount++
-            }
+            )
 
         @Synchronized
         fun releaseSharedVirtualDisplay() {
@@ -56,6 +60,8 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
         }
     }
 
+    private var suspended = false
+    private var released = false
     private var pres: SecondaryDisplayPresentation? = null
     private val displayManager = context.applicationContext.getSystemService(
         Context.DISPLAY_SERVICE
@@ -77,29 +83,34 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
     init {
         displayManager.registerDisplayListener(this, handler)
     }
-    fun updateSurface() {
-        val surface = pres?.getSurfaceHolder()?.surface
-        if (surface != null && surface.isValid) {
-            NativeLibrary.secondarySurfaceChanged(surface)
-        } else {
-            Log.warning("SecondaryDisplay Attempted to update null or invalid surface")
-        }
+    fun updateSurface(sender: SecondaryDisplayPresentation) {
+        if (sender !== pres || suspended || released) return
+        val surface = sender.getSurfaceHolder().surface
+        if (!surface.isValid) return
+        surfaceOwner?.takeIf { it !== sender }?.cancelTouch()
+        surfaceOwner = sender
+        val isVisible = sender.display.displayId != vd.display.displayId
+        NativeLibrary.secondarySurfaceChanged(surface, isVisible)
     }
 
-    fun destroySurface() {
+    fun destroySurface(sender: SecondaryDisplayPresentation) {
+        if (surfaceOwner !== sender) return
+        sender.cancelTouch()
+        surfaceOwner = null
         NativeLibrary.secondarySurfaceDestroyed()
     }
 
+    fun ownsSurface(sender: SecondaryDisplayPresentation) = surfaceOwner === sender
+
     private fun getSecondaryDisplays(): List<Display> {
-        val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         val currentDisplayId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            context.display.displayId
+            context.display?.displayId ?: Display.DEFAULT_DISPLAY
         } else {
             @Suppress("DEPRECATION")
             (context.getSystemService(Context.WINDOW_SERVICE) as WindowManager)
                 .defaultDisplay.displayId
         }
-        val displays = dm.displays
+        val displays = displayManager.displays
         return displays.filter {
             // These flags SEEM to be the basis for what allows a presentation
             // to work. Anything that has these flags should accept a presentation
@@ -116,12 +127,24 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
         }
     }
 
+    fun suspendPresentation() {
+        suspended = true
+        releasePresentation()
+    }
+
+    fun resumePresentation() {
+        suspended = false
+        updateDisplay()
+    }
+
     fun updateDisplay() {
+        if (released || suspended) return
         handler.removeCallbacks(pendingUpdateRunnable)
-        // Waith 200 ms in case a real display comes back online, often happens after sleep
+        // Wait 200 ms in case a real display comes back online, often happens after sleep
         handler.postDelayed(pendingUpdateRunnable, 200L)
     }
-    fun performUpdateDisplay() {
+    private fun performUpdateDisplay() {
+        if (released || suspended) return
         // return early if the parent context is dead or dying
         if (context is android.app.Activity && (context.isFinishing || context.isDestroyed)) {
             return
@@ -146,20 +169,19 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
             currentDisplayId = preferredDisplayId
             secondaryDisplays.first { it.displayId == preferredDisplayId }
         } else {
-            val dm = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-            val default = dm.displays.first { it.displayId == Display.DEFAULT_DISPLAY }
+            val defaultName = displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.name
             // prioritize displays that have a different name from the default display, as
             // some devices such as the Odin 2 create a permanent virtual display with the same
             // name as the default display that should be skipped in most cases
             currentDisplayId = secondaryDisplays.firstOrNull {
-                it.name != default.name && !it.name.contains("Built", true)
+                it.name != defaultName && !it.name.contains("Built", true)
             }?.displayId
                 ?: secondaryDisplays[0].displayId
             secondaryDisplays.first { it.displayId == currentDisplayId }
         }
 
         // if our presentation is already on the right display, ignore
-        if (pres?.display == displayToUse) return
+        if (pres?.display == displayToUse && pres?.isShowing == true) return
 
         // otherwise, make a new presentation
         releasePresentation()
@@ -188,21 +210,24 @@ class SecondaryDisplay(val context: Context) : DisplayManager.DisplayListener {
 
     fun releasePresentation() {
         handler.removeCallbacks(pendingUpdateRunnable)
-        try {
-            pres?.dismiss()
-        } catch (_: Exception) { }
+        val previous = pres ?: return
         pres = null
+        destroySurface(previous)
+        try {
+            previous.dismiss()
+        } catch (e: IllegalArgumentException) {
+            Log.warning("Secondary display already detached: ${e.message}")
+        }
     }
 
     fun releaseVD() {
+        if (released) return
+        released = true
         handler.removeCallbacks(pendingUpdateRunnable)
         displayManager.unregisterDisplayListener(this)
         releasePresentation()
 
-        val isActivityFinishing = (context as? android.app.Activity)?.isFinishing == true
-        if (isActivityFinishing) {
-            releaseSharedVirtualDisplay()
-        }
+        releaseSharedVirtualDisplay()
     }
 
     override fun onDisplayAdded(displayId: Int) {
@@ -250,12 +275,12 @@ class SecondaryDisplayPresentation(
                 height: Int
             ) {
                 Log.debug("SecondaryDisplay Surface changed: ${width}x$height")
-                parent.updateSurface()
+                parent.updateSurface(this@SecondaryDisplayPresentation)
             }
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
                 Log.debug("SecondaryDisplay Surface destroyed")
-                parent.destroySurface()
+                parent.destroySurface(this@SecondaryDisplayPresentation)
             }
         })
 
@@ -266,17 +291,22 @@ class SecondaryDisplayPresentation(
                 view.requestUnbufferedDispatch(event)
             }
 
+            if (!parent.ownsSurface(this)) return@setOnTouchListener false
+            if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                cancelTouch()
+                return@setOnTouchListener true
+            }
             val pointerIndex = event.actionIndex
             val pointerId = event.getPointerId(pointerIndex)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                     if (touchscreenPointerId == -1) {
-                        touchscreenPointerId = pointerId
-                        NativeLibrary.onSecondaryTouchEvent(
+                        val accepted = NativeLibrary.onSecondaryTouchEvent(
                             event.getX(pointerIndex),
                             event.getY(pointerIndex),
                             true
                         )
+                        if (accepted) touchscreenPointerId = pointerId
                     }
                 }
 
@@ -290,10 +320,9 @@ class SecondaryDisplayPresentation(
                     }
                 }
 
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                     if (pointerId == touchscreenPointerId) {
-                        NativeLibrary.onSecondaryTouchEvent(0f, 0f, false)
-                        touchscreenPointerId = -1
+                        cancelTouch()
                     }
                 }
             }
@@ -301,6 +330,12 @@ class SecondaryDisplayPresentation(
         }
 
         setContentView(surfaceView) // Set SurfaceView as content
+    }
+
+    fun cancelTouch() {
+        if (touchscreenPointerId == -1) return
+        touchscreenPointerId = -1
+        NativeLibrary.onSecondaryTouchEvent(0f, 0f, false)
     }
 
     // Publicly accessible method to get the SurfaceHolder

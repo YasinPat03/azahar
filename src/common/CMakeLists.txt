@@ -34,6 +34,7 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     file_derived.h
     file_util.cpp
     file_util.h
+    handheld_trace.h
     hash.h
     hacks/hack_list.h
     hacks/hack_list.cpp
@@ -129,6 +130,11 @@ if (APPLE AND NOT ENABLE_LIBRETRO)
     apple_utils.h
     apple_utils.mm
   )
+endif()
+
+if (ANDROID)
+  # handheld_trace.h uses the ATrace API
+  target_link_libraries(citra_common PUBLIC android)
 endif()
 
 # Android storage is only used for non-libretro Android builds

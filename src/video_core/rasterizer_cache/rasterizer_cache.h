@@ -202,6 +202,41 @@ void RasterizerCache<T>::RemoveFramebuffers(SurfaceId surface_id) {
 }
 
 template <class T>
+bool RasterizerCache<T>::IsSampledAsShadowMap(const Surface& surface) const {
+    using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
+    using CubeFace = Pica::TexturingRegs::CubeFace;
+
+    const auto contains = [&surface](PAddr addr) {
+        return addr >= surface.addr && addr < surface.end;
+    };
+    const auto textures = regs.texturing.GetTextures();
+    if (!regs.lighting.disable && regs.lighting.config0.enable_shadow) {
+        const auto& texture = textures[regs.lighting.config0.shadow_selector.Value() % 3];
+        if (texture.enabled && contains(texture.config.GetPhysicalAddress())) {
+            return true;
+        }
+    }
+
+    const auto& texture = textures[0];
+    if (!texture.enabled) {
+        return false;
+    }
+    switch (texture.config.type) {
+    case TextureType::Shadow2D:
+        return contains(texture.config.GetPhysicalAddress());
+    case TextureType::ShadowCube:
+        for (u32 face = 0; face < 6; face++) {
+            if (contains(regs.texturing.GetCubePhysicalAddress(static_cast<CubeFace>(face)))) {
+                return true;
+            }
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+template <class T>
 void RasterizerCache<T>::RemoveTextureCubeFace(SurfaceId surface_id) {
     if (False(slot_surfaces[surface_id].flags & SurfaceFlagBits::Tracked)) {
         return;
@@ -870,7 +905,10 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
     SurfaceId color_id{};
     u32 color_level{};
     if (using_color_fb)
-        std::tie(color_id, color_rect) = GetSurfaceSubRect(color_params, ScaleMatch::Exact, false);
+        std::tie(color_id, color_rect) =
+            GetSurfaceSubRect(color_params, ScaleMatch::Exact, false,
+                              regs.framebuffer.IsShadowRendering() ? SurfaceFlagBits::ShadowSource
+                                                                   : SurfaceFlagBits{});
 
     Common::Rectangle<u32> depth_rect{};
     SurfaceId depth_id{};
@@ -923,12 +961,20 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
                         boost::icl::length(depth_vp_interval));
     }
 
+    // This can replace the image, so do it before the framebuffer is looked up rather than when the
+    // textures of the draw are bound
+    if (color_id &&
+        (regs.framebuffer.IsShadowRendering() || IsSampledAsShadowMap(slot_surfaces[color_id]))) {
+        slot_surfaces[color_id].EnableShadowAccess();
+    }
+
     const FramebufferParams fb_params = {
         .color_id = color_id,
         .depth_id = depth_id,
         .color_level = color_level,
         .depth_level = depth_level,
         .shadow_rendering = regs.framebuffer.IsShadowRendering(),
+        .color_version = color_id ? slot_surfaces[color_id].image_version : u8{},
     };
 
     auto [it, new_framebuffer] = framebuffers.try_emplace(fb_params);

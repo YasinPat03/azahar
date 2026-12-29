@@ -63,6 +63,8 @@ foreach(KEY IN ITEMS
     "swap_screen"
     "upright_screen"
     "secondary_display_layout"
+    "secondary_screen_fit"
+    "one_screen_per_display"
     "large_screen_proportion"
     "screen_gap"
     "small_screen_position"

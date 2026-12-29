@@ -5,6 +5,7 @@
 #pragma once
 
 #include <span>
+#include <vector>
 #include "video_core/rasterizer_cache/framebuffer_base.h"
 #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
 #include "video_core/rasterizer_cache/surface_base.h"
@@ -59,7 +60,8 @@ struct Handle {
           image_views(std::exchange(other.image_views, {})),
           framebuffer(std::exchange(other.framebuffer, VK_NULL_HANDLE)),
           width(std::exchange(other.width, 0)), height(std::exchange(other.height, 0)),
-          levels(std::exchange(other.levels, 0)), layers(std::exchange(other.layers, 0)) {}
+          levels(std::exchange(other.levels, 0)), layers(std::exchange(other.layers, 0)),
+          is_mutable(std::exchange(other.is_mutable, false)) {}
 
     Handle& operator=(const Handle& other) = delete;
 
@@ -75,6 +77,7 @@ struct Handle {
         height = std::exchange(other.height, 0);
         levels = std::exchange(other.levels, 0);
         layers = std::exchange(other.layers, 0);
+        is_mutable = std::exchange(other.is_mutable, false);
 
         return *this;
     }
@@ -100,6 +103,7 @@ struct Handle {
     u32 height{};
     u32 levels{};
     u32 layers{};
+    bool is_mutable{};
 };
 
 /**
@@ -254,9 +258,13 @@ public:
 
     /// Returns the R32 image view used for atomic load/store.
     vk::ImageView StorageView() noexcept {
+        EnableShadowAccess();
         is_storage = true;
         return ImageView(ViewType::Storage);
     }
+
+    /// Makes sure that the image supports the R32 view that shadow maps are accessed with.
+    void EnableShadowAccess();
 
     /// Uploads pixel data in staging to a rectangle region of the surface texture
     void Upload(const VideoCore::BufferTextureCopy& upload, const VideoCore::StagingData& staging);
@@ -304,6 +312,7 @@ public:
     Scheduler& scheduler;
     FormatTraits traits;
     std::array<Handle, Type::Num> handles;
+    std::vector<Handle> replaced_handles; ///< May still be used by the GPU
     Type current{};
     vk::UniqueImageView depth_view;
     vk::UniqueImageView stencil_view;

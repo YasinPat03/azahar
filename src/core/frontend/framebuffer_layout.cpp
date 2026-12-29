@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <array>
 #include <cmath>
 
 #include "common/assert.h"
@@ -119,7 +120,8 @@ FramebufferLayout PortraitOriginalLayout(u32 width, u32 height, bool swapped, bo
     return res;
 }
 
-FramebufferLayout SingleFrameLayout(u32 width, u32 height, bool swapped, bool upright) {
+static FramebufferLayout SingleFrameLayoutWithFit(u32 width, u32 height, bool swapped, bool upright,
+                                                  int fit) {
     ASSERT(width > 0);
     ASSERT(height > 0);
     // The drawing code needs at least somewhat valid values for both screens
@@ -134,16 +136,20 @@ FramebufferLayout SingleFrameLayout(u32 width, u32 height, bool swapped, bool up
     Common::Rectangle<u32> bot_screen{0, 0, Core::kScreenBottomWidth, Core::kScreenBottomHeight};
 
     const float window_aspect_ratio = static_cast<float>(height) / static_cast<float>(width);
-    const auto aspect_ratio_setting = Settings::values.aspect_ratio.GetValue();
+    using Ratio = Settings::AspectRatio;
+    static constexpr std::array ratios{Ratio::Default, Ratio::Default, Ratio::Default,
+                                       Ratio::Stretch, Ratio::R4_3,    Ratio::R16_9,
+                                       Ratio::R16_10,  Ratio::R21_9};
+    const auto aspect_ratio_setting =
+        fit ? ratios.at(fit) : Settings::values.aspect_ratio.GetValue();
+    const bool integer = fit ? fit == 2 : Settings::values.use_integer_scaling.GetValue();
 
     switch (aspect_ratio_setting) {
     case Settings::AspectRatio::Default:
         // this is the only one where we allow integer scaling to apply
         // also the only option on desktop
-        top_screen = MaxRectangle(screen_window_area, top_screen,
-                                  Settings::values.use_integer_scaling.GetValue());
-        bot_screen = MaxRectangle(screen_window_area, bot_screen,
-                                  Settings::values.use_integer_scaling.GetValue());
+        top_screen = MaxRectangle(screen_window_area, top_screen, integer);
+        bot_screen = MaxRectangle(screen_window_area, bot_screen, integer);
         break;
     case Settings::AspectRatio::Stretch:
         top_screen = MaxRectangle(screen_window_area, window_aspect_ratio);
@@ -157,7 +163,7 @@ FramebufferLayout SingleFrameLayout(u32 width, u32 height, bool swapped, bool up
 
     const bool stretched = (Settings::values.screen_top_stretch.GetValue() && !swapped) ||
                            (Settings::values.screen_bottom_stretch.GetValue() && swapped);
-    if (stretched) {
+    if (stretched && !fit) {
         top_screen = {Settings::values.screen_top_leftright_padding.GetValue(),
                       Settings::values.screen_top_topbottom_padding.GetValue(),
                       width - Settings::values.screen_top_leftright_padding.GetValue(),
@@ -180,6 +186,10 @@ FramebufferLayout SingleFrameLayout(u32 width, u32 height, bool swapped, bool up
     } else {
         return res;
     }
+}
+
+FramebufferLayout SingleFrameLayout(u32 width, u32 height, bool swapped, bool upright) {
+    return SingleFrameLayoutWithFit(width, height, swapped, upright, 0);
 }
 
 FramebufferLayout LargeFrameLayout(u32 width, u32 height, bool swapped, bool upright,
@@ -341,12 +351,17 @@ FramebufferLayout SeparateWindowsLayout(u32 width, u32 height, bool is_secondary
 FramebufferLayout AndroidSecondaryLayout(u32 width, u32 height) {
     const Settings::SecondaryDisplayLayout layout =
         Settings::values.secondary_display_layout.GetValue();
+    const auto single = [&](bool bottom) {
+        return SingleFrameLayoutWithFit(width, height, bottom,
+                                        Settings::values.upright_screen.GetValue(),
+                                        Settings::values.secondary_screen_fit.GetValue());
+    };
     switch (layout) {
     case Settings::SecondaryDisplayLayout::TopScreenOnly:
-        return SingleFrameLayout(width, height, false, Settings::values.upright_screen.GetValue());
+        return single(false);
 
     case Settings::SecondaryDisplayLayout::BottomScreenOnly:
-        return SingleFrameLayout(width, height, true, Settings::values.upright_screen.GetValue());
+        return single(true);
     case Settings::SecondaryDisplayLayout::SideBySide:
         return LargeFrameLayout(width, height, false, Settings::values.upright_screen.GetValue(),
                                 1.0f, Settings::SmallScreenPosition::MiddleRight);
@@ -364,9 +379,21 @@ FramebufferLayout AndroidSecondaryLayout(u32 width, u32 height) {
         // somehow, use OppositeScreenOnly
     case Settings::SecondaryDisplayLayout::OppositeScreenOnly:
     default:
-        return SingleFrameLayout(width, height, !Settings::values.swap_screen.GetValue(),
-                                 Settings::values.upright_screen.GetValue());
+        return single(!Settings::values.swap_screen.GetValue());
     }
+}
+
+Settings::LayoutOption AndroidPrimaryLayoutOption(Settings::LayoutOption selected,
+                                                  bool secondary_attached) {
+    // Any layout other than the default was picked by the user, so leave it alone.
+    const bool shows_screen_twice = secondary_attached &&
+                                    selected == Settings::LayoutOption::LargeScreen &&
+                                    Settings::values.secondary_display_layout.GetValue() ==
+                                        Settings::SecondaryDisplayLayout::OppositeScreenOnly;
+    if (shows_screen_twice && Settings::values.one_screen_per_display.GetValue()) {
+        return Settings::LayoutOption::SingleScreen;
+    }
+    return selected;
 }
 
 FramebufferLayout CustomFrameLayout(u32 width, u32 height, bool is_swapped, bool is_portrait_mode) {

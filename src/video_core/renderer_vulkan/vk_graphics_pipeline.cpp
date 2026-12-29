@@ -5,6 +5,7 @@
 #include <boost/container/static_vector.hpp>
 
 #include "common/alignment.h"
+#include "common/handheld_trace.h"
 #include "common/hash.h"
 #include "common/microprofile.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
@@ -190,6 +191,7 @@ bool GraphicsPipeline::TryBuild(bool wait_built) {
 }
 
 bool GraphicsPipeline::Build(bool fail_on_compile_required) {
+    HANDHELD_SCOPE("Azahar/VK build pipeline");
     MICROPROFILE_SCOPE(Vulkan_Pipeline);
 
     const VertexInputState vertex_input = MakeVertexInputState(instance, info.state.vertex_layout);

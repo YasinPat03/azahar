@@ -4,8 +4,12 @@
 
 #pragma once
 
+#include <array>
+#include <atomic>
 #include "common/common_types.h"
 #include "common/math_util.h"
+#include "common/settings.h"
+#include "core/frontend/framebuffer_layout.h"
 #include "video_core/renderer_base.h"
 #ifdef HAVE_LIBRETRO
 #include "citra_libretro/libretro_vk.h"
@@ -29,10 +33,6 @@ namespace Pica {
 class PicaCore;
 }
 
-namespace Layout {
-struct FramebufferLayout;
-}
-
 namespace VideoCore {
 class GPU;
 }
@@ -51,6 +51,33 @@ struct ScreenInfo {
     TextureInfo texture;
     Common::Rectangle<f32> texcoords;
     vk::ImageView image_view;
+    /// Changes whenever the contents behind image_view do. Zero when they are not tracked.
+    u64 modification_tick;
+};
+
+/// Everything that determines the pixels a window shows. Two equal states produce the same image.
+struct PresentedState {
+    struct Screen {
+        vk::ImageView image_view;
+        u64 modification_tick = 0;
+        Common::Rectangle<f32> texcoords;
+        u32 width = 0;
+        u32 height = 0;
+
+        bool operator==(const Screen&) const = default;
+    };
+
+    std::array<Screen, 3> screens{};
+    Layout::FramebufferLayout layout{};
+    void* render_surface = nullptr;
+    std::array<f32, 3> background{};
+    bool swap_screen = false;
+    bool swap_eyes = false;
+    bool linear_filter = false;
+    Settings::MonoRenderOption mono_option{};
+    u32 pipeline = 0;
+
+    bool operator==(const PresentedState&) const = default;
 };
 
 struct PresentUniformData {
@@ -102,6 +129,9 @@ private:
     void RenderToWindow(PresentWindow& window, const Layout::FramebufferLayout& layout,
                         bool flipped);
 
+    /// Returns true if the current window would show something other than what it already shows.
+    bool HasNewContent(const Layout::FramebufferLayout& layout);
+
     void DrawScreens(Frame* frame, const Layout::FramebufferLayout& layout, bool flipped);
     void DrawBottomScreen(const Layout::FramebufferLayout& layout,
                           const Common::Rectangle<u32>& bottom_screen);
@@ -146,6 +176,9 @@ private:
     u32 current_pipeline = 0;
 
     std::array<ScreenInfo, 3> screen_infos{};
+    std::array<PresentedState, 2> presented_states{};
+    std::array<u32, 2> unchanged_frames{};
+    std::array<std::atomic_bool, 2> force_present{};
     PresentUniformData draw_info{};
     vk::ClearColorValue clear_color{};
 

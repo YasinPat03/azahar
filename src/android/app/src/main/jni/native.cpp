@@ -79,6 +79,7 @@ namespace {
 
 ANativeWindow* s_surface;
 ANativeWindow* s_secondary_surface;
+bool secondary_visible = false;
 
 enum class CompressionStatus : jint {
     Success = 0,
@@ -94,6 +95,14 @@ enum class CompressionStatus : jint {
 std::shared_ptr<Common::DynamicLibrary> vulkan_library{};
 std::unique_ptr<EmuWindow_Android> window;
 std::unique_ptr<EmuWindow_Android> secondary_window;
+
+// Requires surface_mutex
+void UpdateSecondaryDisplayAttached() {
+    if (window) {
+        window->SetSecondaryDisplayAttached(secondary_visible);
+        window->RefreshLayout();
+    }
+}
 
 std::unique_ptr<PlayTime::PlayTimeManager> play_time_manager;
 jlong ptm_current_title_id = std::numeric_limits<jlong>::max(); // Arbitrary default value
@@ -182,7 +191,7 @@ static void PresentLoop(std::stop_token stop_token) {
             continue;
         }
         window->TryPresenting();
-        if (secondary_window) {
+        if (secondary_window && secondary_window->IsPresentationActive()) {
             secondary_window->TryPresenting();
         }
     }
@@ -341,6 +350,9 @@ static Core::System::ResultStatus RunCitra(const std::string& filepath) {
 #endif
         break;
     }
+
+    secondary_window->SetPresentationActive(secondary_visible);
+    UpdateSecondaryDisplayAttached();
 
     Camera::RegisterFactory("image", std::make_unique<Camera::StillImage::Factory>());
 
@@ -501,8 +513,13 @@ void Java_org_citra_citra_1emu_NativeLibrary_surfaceChanged(JNIEnv* env,
 
 void Java_org_citra_citra_1emu_NativeLibrary_secondarySurfaceChanged(JNIEnv* env,
                                                                      [[maybe_unused]] jobject obj,
-                                                                     jobject surf) {
+                                                                     jobject surf,
+                                                                     jboolean visible) {
     std::scoped_lock lock(surface_mutex);
+    secondary_visible = false;
+    if (secondary_window) {
+        secondary_window->SetPresentationActive(false);
+    }
 
     auto& system = Core::System::GetInstance();
 
@@ -534,6 +551,14 @@ void Java_org_citra_citra_1emu_NativeLibrary_secondarySurfaceChanged(JNIEnv* env
         system.GPU().Renderer().NotifySurfaceChanged(true);
     }
 
+    secondary_visible = visible == JNI_TRUE;
+    if (secondary_window) {
+        secondary_window->SetPresentationActive(secondary_visible);
+    }
+    // Deliberately not done when the surface is destroyed: that also happens while the app is in
+    // the background, and the primary layout would visibly change back and forth on return.
+    // Losing the display brings up the hidden fallback surface, which ends up here.
+    UpdateSecondaryDisplayAttached();
     LOG_INFO(Frontend, "Secondary Surface changed");
 }
 
@@ -541,9 +566,12 @@ void Java_org_citra_citra_1emu_NativeLibrary_secondarySurfaceDestroyed(
     JNIEnv* env, [[maybe_unused]] jobject obj) {
     std::scoped_lock lock(surface_mutex);
 
+    secondary_visible = false;
     if (s_secondary_surface != nullptr) {
-        if (secondary_window)
+        if (secondary_window) {
+            secondary_window->SetPresentationActive(false);
             secondary_window->OnSurfaceChanged(nullptr);
+        }
         ANativeWindow_release(s_secondary_surface);
         s_secondary_surface = nullptr;
     }
@@ -934,32 +962,34 @@ jboolean Java_org_citra_citra_1emu_NativeLibrary_onTouchEvent([[maybe_unused]] J
                                                               [[maybe_unused]] jobject obj,
                                                               jfloat x, jfloat y,
                                                               jboolean pressed) {
-    return static_cast<jboolean>(
-        window->OnTouchEvent(static_cast<int>(x + 0.5), static_cast<int>(y + 0.5), pressed));
+    std::scoped_lock lock(surface_mutex);
+    return window && window->OnTouchEvent(static_cast<int>(x), static_cast<int>(y), pressed);
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_onTouchMoved([[maybe_unused]] JNIEnv* env,
                                                           [[maybe_unused]] jobject obj, jfloat x,
                                                           jfloat y) {
-    window->OnTouchMoved((int)x, (int)y);
+    std::scoped_lock lock(surface_mutex);
+    if (window) {
+        window->OnTouchMoved(static_cast<int>(x), static_cast<int>(y));
+    }
 }
 
 jboolean Java_org_citra_citra_1emu_NativeLibrary_onSecondaryTouchEvent([[maybe_unused]] JNIEnv* env,
                                                                        [[maybe_unused]] jobject obj,
                                                                        jfloat x, jfloat y,
                                                                        jboolean pressed) {
-    if (!secondary_window) {
-        return JNI_FALSE;
-    }
-    return static_cast<jboolean>(secondary_window->OnTouchEvent(
-        static_cast<int>(x + 0.5), static_cast<int>(y + 0.5), pressed));
+    std::scoped_lock lock(surface_mutex);
+    return secondary_visible && secondary_window &&
+           secondary_window->OnTouchEvent(static_cast<int>(x), static_cast<int>(y), pressed);
 }
 
 void Java_org_citra_citra_1emu_NativeLibrary_onSecondaryTouchMoved([[maybe_unused]] JNIEnv* env,
                                                                    [[maybe_unused]] jobject obj,
                                                                    jfloat x, jfloat y) {
-    if (secondary_window) {
-        secondary_window->OnTouchMoved((int)x, (int)y);
+    std::scoped_lock lock(surface_mutex);
+    if (secondary_visible && secondary_window) {
+        secondary_window->OnTouchMoved(static_cast<int>(x), static_cast<int>(y));
     }
 }
 

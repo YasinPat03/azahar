@@ -3,6 +3,7 @@
 // Refer to the LICENSE.txt file included.
 
 #include "common/assert.h"
+#include "common/handheld_trace.h"
 #include "common/logging/log.h"
 #include "common/memory_detect.h"
 #include "common/microprofile.h"
@@ -140,6 +141,9 @@ RendererVulkan::~RendererVulkan() {
     vk::Device device = instance.GetDevice();
     scheduler.Finish();
     main_present_window.WaitPresent();
+    if (secondary_present_window_ptr) {
+        secondary_present_window_ptr->WaitPresent();
+    }
     device.waitIdle();
 
     device.destroyShaderModule(present_vertex_shader);
@@ -176,6 +180,9 @@ void RendererVulkan::PrepareRendertarget() {
         const auto color_fill = fb_id == 0 ? regs_lcd.color_fill_top : regs_lcd.color_fill_bottom;
         if (color_fill.is_enabled) {
             screen_infos[i].image_view = texture.image_view;
+            const auto color = color_fill.AsVector();
+            screen_infos[i].modification_tick =
+                1 + (color.r() | (u32{color.g()} << 8) | (u32{color.b()} << 16));
             FillScreen(color_fill.AsVector(), texture);
             continue;
         }
@@ -233,10 +240,72 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout& 
     });
 }
 
+bool RendererVulkan::HasNewContent(const Layout::FramebufferLayout& layout) {
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO)
+    // The compositor keeps showing the last buffer, so presenting the same image again only costs
+    // power. 30 FPS titles and idle screens hit this on at least every other VBlank.
+    // Refresh occasionally regardless, to bound the effect of anything the state fails to capture.
+    static constexpr u32 MaxUnchangedFrames = 30;
+
+    PresentedState state{
+        .layout = layout,
+        .render_surface =
+            (isSecondaryWindow ? *secondary_window : render_window).GetWindowInfo().render_surface,
+        .background = {Settings::values.bg_red.GetValue(), Settings::values.bg_green.GetValue(),
+                       Settings::values.bg_blue.GetValue()},
+        .swap_screen = Settings::values.swap_screen.GetValue(),
+        .swap_eyes = Settings::values.swap_eyes_3d.GetValue(),
+        .linear_filter = Settings::values.filter_mode.GetValue(),
+        .mono_option = Settings::values.mono_render_option.GetValue(),
+        .pipeline = current_pipeline,
+    };
+
+    bool tracked = true;
+    for (u32 i = 0; i < screen_infos.size(); i++) {
+        const bool is_visible = i == 2 ? layout.bottom_screen_enabled : layout.top_screen_enabled;
+        if (!is_visible) {
+            continue;
+        }
+        const ScreenInfo& info = screen_infos[i];
+        tracked &= info.modification_tick != 0;
+        state.screens[i] = {
+            .image_view = info.image_view,
+            .modification_tick = info.modification_tick,
+            .texcoords = info.texcoords,
+            .width = info.texture.width,
+            .height = info.texture.height,
+        };
+    }
+
+    PresentedState& presented = presented_states[isSecondaryWindow];
+    u32& unchanged = unchanged_frames[isSecondaryWindow];
+    const bool update_requested = force_present[isSecondaryWindow].exchange(false) ||
+                                  settings.bg_color_update_requested.load() ||
+                                  settings.shader_update_requested.load() ||
+                                  render_window.GetCursorInfo().visible;
+    if (tracked && !update_requested && state == presented && ++unchanged < MaxUnchangedFrames) {
+        return false;
+    }
+    presented = state;
+    unchanged = 0;
+#endif
+    return true;
+}
+
 void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::FramebufferLayout& layout,
                                     bool flipped) {
-    if (!Settings::values.use_skip_duplicate_frames.GetValue() ||
-        Core::PerfStats::game_frames_updated) {
+    HANDHELD_SCOPE(isSecondaryWindow ? "Azahar/secondary VK" : "Azahar/primary VK");
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO)
+    // Above full speed the display cannot show every frame. Leave out the ones it has no room for
+    // rather than let it set the emulation speed.
+    const double frame_limit = Settings::GetFrameLimit();
+    if ((frame_limit == 0 || frame_limit > 100) && window.IsBacklogged()) {
+        return;
+    }
+#endif
+    if ((!Settings::values.use_skip_duplicate_frames.GetValue() ||
+         Core::PerfStats::game_frames_updated) &&
+        HasNewContent(layout)) {
         Frame* frame = window.GetRenderFrame();
 
         if (layout.width != frame->width || layout.height != frame->height) {
@@ -255,8 +324,8 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
         window.Present(frame);
         if ((secondaryWindowEnabled && isSecondaryWindow) || (!secondaryWindowEnabled)) {
             Core::PerfStats::game_frames_updated = false;
-            screenRendered = true;
         }
+        screenRendered = true;
     }
 }
 
@@ -286,6 +355,7 @@ void RendererVulkan::LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuff
                                       screen_info)) {
         // Reset the screen info's display texture to its own permanent texture
         screen_info.image_view = screen_info.texture.image_view;
+        screen_info.modification_tick = 0;
         screen_info.texcoords = {0.f, 0.f, 1.f, 1.f};
 
         ASSERT(false);
@@ -1125,11 +1195,9 @@ void RendererVulkan::SwapBuffers() {
 #endif
 
 #ifdef ANDROID
-    if (secondary_window) {
-        secondaryWindowEnabled = true;
-    } else {
-        secondaryWindowEnabled = false;
-    }
+    // Snapshot once so the final submission consumes the frame exactly once
+    // even when the presentation is detached between the two draws.
+    secondaryWindowEnabled = secondary_window && secondary_window->IsPresentationActive();
 #endif
 
     const Layout::FramebufferLayout& layout = render_window.GetFramebufferLayout();
@@ -1152,7 +1220,7 @@ void RendererVulkan::SwapBuffers() {
 #endif
 
 #ifdef ANDROID
-    if (secondary_window) {
+    if (secondaryWindowEnabled) {
         const auto& secondary_layout = secondary_window->GetFramebufferLayout();
         if (!secondary_present_window_ptr) {
             secondary_present_window_ptr = std::make_unique<PresentWindow>(
@@ -1491,6 +1559,8 @@ void RendererVulkan::NotifySurfaceChanged(bool is_second_window) {
     } else {
         main_present_window.NotifySurfaceChanged();
     }
+    // A new surface starts out blank even when the image it should show has not changed.
+    force_present[is_second_window] = true;
 }
 
 } // namespace Vulkan

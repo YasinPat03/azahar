@@ -7,6 +7,7 @@
 #include <glslang/Include/ResourceLimits.h>
 #include <glslang/Public/ShaderLang.h>
 #include "common/assert.h"
+#include "common/handheld_trace.h"
 #include "common/literals.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
@@ -237,6 +238,7 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
 
 vk::ShaderModule Compile(std::string_view code, vk::ShaderStageFlagBits stage, vk::Device device,
                          std::string_view premable) {
+    HANDHELD_SCOPE("Azahar/VK compile shader");
     return CompileSPV(CompileGLSL(code, stage, premable), device);
 }
 

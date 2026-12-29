@@ -414,7 +414,7 @@ LibRetroVKInstance::LibRetroVKInstance(Frontend::EmuWindow& window,
     // Get queues from LibRetro
     graphics_queue = vulkan_intf->queue;
     queue_family_index = vulkan_intf->queue_index;
-    present_queue = graphics_queue; // Same queue for LibRetro
+    present_queues.fill(graphics_queue); // Same queue for LibRetro
 
     if (!graphics_queue) {
         LOG_CRITICAL(Render_Vulkan, "LibRetro provided invalid graphics queue!");

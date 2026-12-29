@@ -49,6 +49,9 @@ public:
     /// Recreates the render frame to match provided parameters.
     void RecreateFrame(Frame* frame, u32 width, u32 height);
 
+    /// Returns true if every frame is still waiting to be shown, so GetRenderFrame would block.
+    [[nodiscard]] bool IsBacklogged();
+
     /// Queues the provided frame for presentation.
     void Present(Frame* frame);
 
@@ -84,6 +87,7 @@ private:
     Swapchain swapchain;
     vk::CommandPool command_pool;
     vk::Queue graphics_queue;
+    vk::Queue present_queue_handle;
     vk::RenderPass present_renderpass;
     std::vector<Frame> swap_chain;
     std::queue<Frame*> free_queue;

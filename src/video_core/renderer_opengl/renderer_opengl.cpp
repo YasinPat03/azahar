@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include "common/handheld_trace.h"
 #include "common/logging/log.h"
 #include "common/microprofile.h"
 #include "common/settings.h"
@@ -116,9 +117,7 @@ void RendererOpenGL::SwapBuffers() {
     }
 
 #ifdef ANDROID
-    // On Android, if secondary_window is defined at all,
-    // it means we have a second display
-    if (secondary_window) {
+    if (secondary_window && secondary_window->IsPresentationActive()) {
         if (present_to_screen) {
             const auto& secondary_layout = secondary_window->GetFramebufferLayout();
             RenderToMailbox(secondary_layout, secondary_window->mailbox, false);
@@ -225,6 +224,9 @@ void RendererOpenGL::PrepareRendertarget() {
 void RendererOpenGL::RenderToMailbox(const Layout::FramebufferLayout& layout,
                                      std::unique_ptr<Frontend::TextureMailbox>& mailbox,
                                      bool flipped) {
+    HANDHELD_SCOPE(flipped                              ? "Azahar/dump GL"
+                   : &mailbox == &render_window.mailbox ? "Azahar/primary GL"
+                                                        : "Azahar/secondary GL");
     Frontend::Frame* frame;
     {
         MICROPROFILE_SCOPE(OpenGL_WaitPresent);

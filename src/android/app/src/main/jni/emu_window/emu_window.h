@@ -21,6 +21,13 @@ public:
     EmuWindow_Android(ANativeWindow* surface, bool is_secondary = false);
     ~EmuWindow_Android();
 
+    /// Recalculates the layout for the current surface after something other than its size changed.
+    void RefreshLayout() {
+        if (window_width > 0 && window_height > 0) {
+            OnFramebufferSizeChanged();
+        }
+    }
+
     /// Called by the onSurfaceChanges() method to change the surface
     bool OnSurfaceChanged(ANativeWindow* surface);
 

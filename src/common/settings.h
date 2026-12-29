@@ -601,6 +601,8 @@ struct Values {
     SwitchableSetting<bool> upright_screen{false, Keys::upright_screen};
     SwitchableSetting<SecondaryDisplayLayout> secondary_display_layout{
         SecondaryDisplayLayout::OppositeScreenOnly, Keys::secondary_display_layout};
+    SwitchableSetting<int, true> secondary_screen_fit{0, 0, 7, Keys::secondary_screen_fit};
+    SwitchableSetting<bool> one_screen_per_display{true, Keys::one_screen_per_display};
     SwitchableSetting<std::vector<LayoutOption>> layouts_to_cycle{
         {LayoutOption::Default, LayoutOption::SingleScreen, LayoutOption::LargeScreen,
          LayoutOption::SideScreen,

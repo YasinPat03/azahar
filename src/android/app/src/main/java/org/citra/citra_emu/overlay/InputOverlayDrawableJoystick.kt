@@ -187,7 +187,7 @@ class InputOverlayDrawableJoystick(
                 overlay.hapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
             }
 
-            return oldXAxis != this.xAxis && oldYAxis != this.yAxis
+            return oldXAxis != this.xAxis || oldYAxis != this.yAxis
         }
         return false
     }

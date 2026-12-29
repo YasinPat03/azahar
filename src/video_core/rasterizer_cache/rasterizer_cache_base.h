@@ -302,6 +302,9 @@ private:
     /// Removes any framebuffers that reference the provided surface_id.
     void RemoveFramebuffers(SurfaceId surface_id);
 
+    /// Returns true if the current draw reads a shadow map from the memory of the surface
+    bool IsSampledAsShadowMap(const Surface& surface) const;
+
     /// Removes any references of the provided surface id from cached texture cubes.
     void RemoveTextureCubeFace(SurfaceId surface_id);
 

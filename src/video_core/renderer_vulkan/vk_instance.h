@@ -97,8 +97,10 @@ public:
         return graphics_queue;
     }
 
-    vk::Queue GetPresentQueue() const {
-        return present_queue;
+    /// Returns the queue to present a window on. This is the graphics queue unless the GPU has a
+    /// queue to spare for the window.
+    vk::Queue GetPresentQueue(bool is_secondary_window) const {
+        return present_queues[is_secondary_window];
     }
 
     /// Returns true when a known debugging tool is attached.
@@ -314,10 +316,19 @@ public:
         return min_imported_host_pointer_alignment;
     }
 
-    /// Returns true if commands should be flushed at the end of each major renderpass
-    bool ShouldFlush() const {
-        return driver_id == vk::DriverIdKHR::eArmProprietary ||
-               driver_id == vk::DriverIdKHR::eQualcommProprietary;
+    /// Returns how many draws to batch before submitting at the end of a renderpass, so the GPU can
+    /// start on them early. Zero leaves all submission to the end of the frame.
+    u32 DrawsBetweenFlushes() const {
+        switch (driver_id) {
+        case vk::DriverIdKHR::eArmProprietary:
+            return 20;
+        case vk::DriverIdKHR::eQualcommProprietary:
+            // Each submission costs an expensive trip through the kernel driver. On an Adreno 722
+            // this keeps the GPU as busy as flushing every 20 draws, for a fifth less CPU time.
+            return 100;
+        default:
+            return 0;
+        }
     }
 
 protected:
@@ -355,7 +366,7 @@ protected:
     DebugCallback debug_callback;
     std::string vendor_name;
     VmaAllocator allocator{};
-    vk::Queue present_queue;
+    std::array<vk::Queue, 2> present_queues;
     vk::Queue graphics_queue;
     std::vector<vk::PhysicalDevice> physical_devices;
     FormatTraits null_traits;

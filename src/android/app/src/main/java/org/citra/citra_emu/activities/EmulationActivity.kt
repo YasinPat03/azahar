@@ -259,15 +259,16 @@ class EmulationActivity : AppCompatActivity() {
             }
         }
         super.onResume()
+        if (::gamepadEventHandler.isInitialized) gamepadEventHandler.resume()
     }
 
     override fun onStop() {
-        secondaryDisplayManager.releasePresentation()
+        secondaryDisplayManager.suspendPresentation()
         super.onStop()
     }
 
     override fun onPause() {
-        gamepadEventHandler.reset()
+        if (::gamepadEventHandler.isInitialized) gamepadEventHandler.pause()
         super.onPause()
     }
 
@@ -278,7 +279,7 @@ class EmulationActivity : AppCompatActivity() {
 
     public override fun onRestart() {
         super.onRestart()
-        secondaryDisplayManager.updateDisplay()
+        secondaryDisplayManager.resumePresentation()
         NativeLibrary.reloadCameraDevices()
     }
 
@@ -301,7 +302,6 @@ class EmulationActivity : AppCompatActivity() {
         NativeLibrary.playTimeManagerStop()
         isEmulationRunning = false
         instance = null
-        secondaryDisplayManager.releasePresentation()
         secondaryDisplayManager.releaseVD()
 
         if (isFinishing) {

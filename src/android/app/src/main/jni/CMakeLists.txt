@@ -37,6 +37,13 @@ add_library(citra-android SHARED
 target_link_libraries(citra-android PRIVATE audio_core citra_common citra_core input_common network)
 target_link_libraries(citra-android PRIVATE android camera2ndk inih jnigraphics log mediandk yuv)
 
+# Only the JVM looks symbols up in this library. Hiding everything else lets the linker bind
+# internal calls directly instead of through the PLT, and lets LTO inline and discard more.
+target_link_options(citra-android PRIVATE
+    "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
+set_target_properties(citra-android PROPERTIES
+    LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/exports.map")
+
 if (ENABLE_OPENGL)
     target_sources(citra-android PRIVATE
         emu_window/emu_window_gl.cpp

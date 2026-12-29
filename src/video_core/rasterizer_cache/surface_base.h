@@ -86,11 +86,15 @@ private:
 
 public:
     SurfaceFlagBits flags{};
+    /// Changes when the host image is replaced, which makes the framebuffers that use it outdated
+    u8 image_version{};
     const Material* material = nullptr;
     SurfaceRegions invalid_regions;
     u32 fill_size = 0;
     std::array<u8, 4> fill_data{};
-    u64 modification_tick = 1;
+    /// Never repeats across surfaces: the upper half identifies the surface, the lower half counts
+    /// its modifications.
+    u64 modification_tick;
 #ifdef ENABLE_SURFACE_VIEWER
     SurfaceDebugTracking debug{};
 #endif

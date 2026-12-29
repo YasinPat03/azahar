@@ -84,6 +84,27 @@
         <item>7</item>
     </integer-array>
 
+    <string-array name="secondaryScreenFits">
+        <item>@string/secondary_fit_inherit</item>
+        <item>@string/secondary_fit_native</item>
+        <item>@string/secondary_fit_integer</item>
+        <item>@string/aspect_ratio_stretch</item>
+        <item>@string/aspect_ratio_4_3</item>
+        <item>@string/aspect_ratio_16_9</item>
+        <item>@string/aspect_ratio_16_10_fullscreen_stretched</item>
+        <item>@string/aspect_ratio_21_9_fullscreen</item>
+    </string-array>
+    <integer-array name="secondaryScreenFitValues">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+        <item>5</item>
+        <item>6</item>
+        <item>7</item>
+    </integer-array>
+
     <string-array name="aspectRatioNames">
         <item>@string/aspect_ratio_default</item>
         <item>@string/aspect_ratio_16_9</item>

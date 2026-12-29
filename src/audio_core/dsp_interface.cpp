@@ -10,6 +10,7 @@
 #include "audio_core/sink.h"
 #include "audio_core/sink_details.h"
 #include "common/assert.h"
+#include "common/handheld_trace.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
 #include "core/core.h"
@@ -185,6 +186,7 @@ void DspInterface::OutputCallback(s16* buffer, std::size_t num_frames) {
         DrainFifoBacklog(num_frames);
     }
 
+    HANDHELD_COUNTER("Azahar/audio missing frames", num_frames - frames_written);
     if (frames_written > 0) {
         std::memcpy(&last_frame[0], buffer + 2 * (frames_written - 1), 2 * sizeof(s16));
     }

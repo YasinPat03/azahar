@@ -34,6 +34,10 @@ endif()
 
 target_link_libraries(tests PRIVATE citra_common citra_core video_core audio_core)
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} catch2 nihstro-headers Threads::Threads)
+if (ENABLE_VULKAN)
+    # Validates the generated shaders
+    target_link_libraries(tests PRIVATE sirit SPIRV-Tools-static)
+endif()
 
 if (ENABLE_LIBRETRO)
     target_sources(tests PRIVATE citra_libretro/video_views.cpp)

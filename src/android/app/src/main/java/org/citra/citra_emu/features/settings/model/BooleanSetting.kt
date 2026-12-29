@@ -156,6 +156,11 @@ enum class BooleanSetting(
         CitraSettings.SECTION_LAYOUT,
         true
     ),
+    ONE_SCREEN_PER_DISPLAY(
+        SettingKeys.one_screen_per_display(),
+        CitraSettings.SECTION_LAYOUT,
+        true
+    ),
     SIMULATE_3DS_GPU_TIMINGS(
         SettingKeys.simulate_3ds_gpu_timings(),
         CitraSettings.SECTION_RENDERER,

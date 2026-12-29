@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <tuple>
 #include <utility>
@@ -255,6 +256,21 @@ public:
                                         bool is_portrait_mode = {});
 
     std::unique_ptr<TextureMailbox> mailbox = nullptr;
+#ifdef ANDROID
+    // The Android fallback Surface exists for initialization only. A real
+    // presentation can attach or detach independently of the emulation thread.
+    bool IsPresentationActive() const {
+        return presentation_active.load(std::memory_order_acquire);
+    }
+    void SetPresentationActive(bool active) {
+        presentation_active.store(active, std::memory_order_release);
+    }
+    /// Tells the primary window whether another display is showing the secondary window.
+    void SetSecondaryDisplayAttached(bool attached) {
+        secondary_display_attached.store(attached, std::memory_order_release);
+    }
+#endif
+
     bool isSecondary() const {
         return is_secondary;
     }
@@ -318,6 +334,10 @@ protected:
         framebuffer_layout = layout;
     }
 
+#ifdef ANDROID
+    std::atomic<bool> presentation_active{true};
+    std::atomic<bool> secondary_display_attached{false};
+#endif
     bool is_secondary{};
     bool strict_context_required{};
     WindowSystemInfo window_info;

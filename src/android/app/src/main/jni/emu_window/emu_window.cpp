@@ -33,7 +33,9 @@ bool EmuWindow_Android::OnSurfaceChanged(ANativeWindow* surface) {
     render_window = surface;
     window_info.type = Frontend::WindowSystemType::Android;
     window_info.render_surface = surface;
-    OnFramebufferSizeChanged();
+    if (window_width > 0 && window_height > 0) {
+        OnFramebufferSizeChanged();
+    }
     return true;
 }
 

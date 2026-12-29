@@ -14,6 +14,10 @@ FramebufferConfig::FramebufferConfig(const Pica::RegsInternal& regs, bool store_
     const auto& output_merger = regs.framebuffer.output_merger;
     scissor_test_mode.Assign(regs.rasterizer.scissor_test.mode);
     depthmap_enable.Assign(regs.rasterizer.depthmap_enable);
+    is_depth_unmodified.Assign(
+        regs.rasterizer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::ZBuffering &&
+        f24::FromRaw(regs.rasterizer.viewport_depth_range).ToFloat32() == -1.f &&
+        f24::FromRaw(regs.rasterizer.viewport_depth_near_plane).ToFloat32() == 0.f);
     shadow_rendering.Assign(regs.framebuffer.IsShadowRendering());
     alpha_test_func.Assign(output_merger.alpha_test.enable
                                ? output_merger.alpha_test.func.Value()
@@ -49,6 +53,17 @@ void FramebufferConfig::Normalize() {
 }
 
 void FramebufferConfig::ApplyProfile(const Profile& profile) {
+    // Converting from the [-1, 1] range rounds the depth
+    if (profile.has_minus_one_to_one_range) {
+        is_depth_unmodified.Assign(0);
+    }
+
+    // Vulkan includes the scissor box in the scissor of the draw. Unlike a discard in the shader,
+    // that does not prevent the GPU from rejecting hidden fragments early.
+    if (profile.is_vulkan && scissor_test_mode == Pica::RasterizerRegs::ScissorMode::Include) {
+        scissor_test_mode.Assign(Pica::RasterizerRegs::ScissorMode::Disabled);
+    }
+
     using ColorFormat = Pica::FramebufferRegs::ColorFormat;
     if (color_format == ColorFormat::RGB565 || color_format == ColorFormat::RGB5A1 ||
         color_format == ColorFormat::RGBA4) {

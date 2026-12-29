@@ -58,6 +58,8 @@ object SettingKeys {
     external fun swap_screen(): String
     external fun upright_screen(): String
     external fun secondary_display_layout(): String
+    external fun secondary_screen_fit(): String
+    external fun one_screen_per_display(): String
     external fun large_screen_proportion(): String
     external fun screen_gap(): String
     external fun small_screen_position(): String

@@ -5,6 +5,7 @@
 #include <limits>
 #include <boost/container/static_vector.hpp>
 #include "common/assert.h"
+#include "common/handheld_trace.h"
 #include "video_core/rasterizer_cache/pixel_format.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_render_manager.h"
@@ -12,8 +13,6 @@
 #include "video_core/renderer_vulkan/vk_texture_runtime.h"
 
 namespace Vulkan {
-
-constexpr u32 MinDrawsToFlush = 20;
 
 using VideoCore::PixelFormat;
 using VideoCore::SurfaceType;
@@ -76,6 +75,7 @@ void RenderManager::EndRendering() {
         return;
     }
 
+    HANDHELD_SCOPE("Azahar/VK end render pass");
     scheduler.Record([images = images, aspects = aspects,
                       shadow_rendering = shadow_rendering](vk::CommandBuffer cmdbuf) {
         u32 num_barriers = 0;
@@ -135,7 +135,8 @@ void RenderManager::EndRendering() {
 
     // The Mali guide recommends flushing at the end of each major renderpass
     // Testing has shown this has a significant effect on rendering performance
-    if (num_draws > MinDrawsToFlush && instance.ShouldFlush()) {
+    const u32 draws_between_flushes = instance.DrawsBetweenFlushes();
+    if (draws_between_flushes != 0 && num_draws > draws_between_flushes) {
         scheduler.Flush();
         num_draws = 0;
     }

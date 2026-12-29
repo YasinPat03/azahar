@@ -424,6 +424,14 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # 3 - Show both screens side by side
 )") DECLARE_KEY(secondary_display_layout) BOOST_HANA_STRING(R"(
 
+# Secondary single-screen fit: inherit, native, integer, stretch, 4:3, 16:9, 16:10, 21:9
+)") DECLARE_KEY(secondary_screen_fit) BOOST_HANA_STRING(R"(
+
+# While the secondary display shows the opposite screen, show a single screen on the primary display
+# Applies when layout_option is Large Screen
+# 0: Off, 1: On (default)
+)") DECLARE_KEY(one_screen_per_display) BOOST_HANA_STRING(R"(
+
 # Screen placement settings when using Cardboard VR (render3d = 4)
 # 30 - 100: Screen size as a percentage of the viewport. 85 (default)
 )") DECLARE_KEY(cardboard_screen_size) BOOST_HANA_STRING(R"(

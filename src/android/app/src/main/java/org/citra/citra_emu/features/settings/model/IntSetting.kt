@@ -52,6 +52,7 @@ enum class IntSetting(
         CitraSettings.SECTION_LAYOUT,
         4
     ),
+    SECONDARY_SCREEN_FIT(SettingKeys.secondary_screen_fit(), CitraSettings.SECTION_LAYOUT, 0),
     PORTRAIT_TOP_X(SettingKeys.custom_portrait_top_x(), CitraSettings.SECTION_LAYOUT, 0),
     PORTRAIT_TOP_Y(SettingKeys.custom_portrait_top_y(), CitraSettings.SECTION_LAYOUT, 0),
     PORTRAIT_TOP_WIDTH(SettingKeys.custom_portrait_top_width(), CitraSettings.SECTION_LAYOUT, 800),

@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include "common/handheld_trace.h"
 #include "video_core/renderer_vulkan/vk_texture_runtime.h"
 
 #include <algorithm>
@@ -199,6 +200,7 @@ void Handle::Create(u32 width, u32 height, u32 levels, TextureType type, vk::For
     this->height = height;
     this->levels = levels;
     this->layers = is_cube_map ? 6 : 1;
+    this->is_mutable = static_cast<bool>(flags & vk::ImageCreateFlagBits::eMutableFormat);
 
     const std::array format_list = {
         vk::Format::eR8G8B8A8Unorm,
@@ -787,15 +789,16 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
         return;
     }
 
-    bool is_mutable = traits.native == vk::Format::eR8G8B8A8Unorm;
+    // Mutable images are not compressed by some drivers, which costs a lot of bandwidth when they
+    // are render targets. Only allow it when needed, EnableShadowAccess replaces the image
+    // otherwise.
+    const bool is_mutable = True(flags & VideoCore::SurfaceFlagBits::ShadowSource);
 
-    if (True(flags & VideoCore::SurfaceFlagBits::ShadowSource) &&
-        traits.native != vk::Format::eR8G8B8A8Unorm) {
+    if (is_mutable && traits.native != vk::Format::eR8G8B8A8Unorm) {
         // If the surface is a shadow source, it needs conversion
         // to be forced as it always has to be RGBA8
         traits = instance.GetTraits(VideoCore::PixelFormat::RGBA8);
         traits.needs_conversion = true;
-        is_mutable = true;
     }
 
     const vk::Format format = traits.native;
@@ -926,6 +929,8 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceBase& surface
 
 void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
                      const VideoCore::StagingData& staging) {
+    HANDHELD_SCOPE("Azahar/VK upload");
+    HANDHELD_COUNTER("Azahar/upload bytes", staging.size);
     runtime.renderpass_cache.EndRendering();
 
     const RecordParams params = {
@@ -1103,6 +1108,8 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
 
 void Surface::Download(const VideoCore::BufferTextureCopy& download,
                        const VideoCore::StagingData& staging) {
+    HANDHELD_SCOPE("Azahar/VK readback");
+    HANDHELD_COUNTER("Azahar/readback bytes", staging.size);
     SCOPE_EXIT({
         scheduler.Finish();
         runtime.download_buffer.Commit(staging.size);
@@ -1205,7 +1212,7 @@ void Surface::RecordDownload(Type image_type, const VideoCore::BufferTextureCopy
 }
 
 void Surface::ScaleUp(u32 new_scale, u8 new_sample_count) {
-    const bool is_mutable = pixel_format == VideoCore::PixelFormat::RGBA8;
+    const bool is_mutable = True(flags & VideoCore::SurfaceFlagBits::ShadowSource);
 
     vk::ImageCreateFlags flags{};
     if (texture_type == VideoCore::TextureType::CubeMap) {
@@ -1269,6 +1276,83 @@ void Surface::ScaleUp(u32 new_scale, u8 new_sample_count) {
                                    vk::DependencyFlagBits::eByRegion, {}, {}, barriers);
         });
     }
+}
+
+void Surface::EnableShadowAccess() {
+    Handle& handle = handles[current];
+    if (!handle || handle.is_mutable || traits.native != vk::Format::eR8G8B8A8Unorm) {
+        return;
+    }
+
+    runtime.renderpass_cache.EndRendering();
+    image_version++;
+
+    Handle& source = replaced_handles.emplace_back(std::move(handle));
+    vk::ImageCreateFlags flags = vk::ImageCreateFlagBits::eMutableFormat;
+    if (texture_type == VideoCore::TextureType::CubeMap) {
+        flags |= vk::ImageCreateFlagBits::eCubeCompatible;
+    }
+    handle.Create(source.width, source.height, source.levels, texture_type, traits.native,
+                  vk::SampleCountFlagBits::e1,
+                  traits.usage | vk::ImageUsageFlagBits::eColorAttachment |
+                      vk::ImageUsageFlagBits::eStorage,
+                  flags, traits.aspect, instance.IsImageFormatListSupported(),
+                  DebugName(current == Type::Scaled));
+
+    boost::container::small_vector<vk::ImageCopy, 8> copies;
+    for (u32 level = 0; level < source.levels; level++) {
+        const vk::ImageSubresourceLayers subresource = {
+            .aspectMask = traits.aspect,
+            .mipLevel = level,
+            .baseArrayLayer = 0,
+            .layerCount = source.layers,
+        };
+        copies.push_back(vk::ImageCopy{
+            .srcSubresource = subresource,
+            .dstSubresource = subresource,
+            .extent = {std::max(source.width >> level, 1u), std::max(source.height >> level, 1u),
+                       1},
+        });
+    }
+
+    scheduler.Record([src_image = source.image, dst_image = handle.image, aspect = traits.aspect,
+                      copies = std::move(copies)](vk::CommandBuffer cmdbuf) {
+        const auto make_barrier = [aspect](vk::Image image, vk::AccessFlags src_access,
+                                           vk::AccessFlags dst_access, vk::ImageLayout old_layout,
+                                           vk::ImageLayout new_layout) {
+            return vk::ImageMemoryBarrier{
+                .srcAccessMask = src_access,
+                .dstAccessMask = dst_access,
+                .oldLayout = old_layout,
+                .newLayout = new_layout,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange = MakeSubresourceRange(aspect, 0, VK_REMAINING_MIP_LEVELS),
+            };
+        };
+        constexpr auto all_access =
+            vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+        const std::array pre_barriers = {
+            make_barrier(src_image, vk::AccessFlagBits::eMemoryWrite,
+                         vk::AccessFlagBits::eTransferRead, vk::ImageLayout::eGeneral,
+                         vk::ImageLayout::eTransferSrcOptimal),
+            make_barrier(dst_image, vk::AccessFlagBits::eNone, vk::AccessFlagBits::eTransferWrite,
+                         vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal),
+        };
+        const std::array post_barriers = {
+            make_barrier(src_image, vk::AccessFlagBits::eNone, all_access,
+                         vk::ImageLayout::eTransferSrcOptimal, vk::ImageLayout::eGeneral),
+            make_barrier(dst_image, vk::AccessFlagBits::eTransferWrite, all_access,
+                         vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eGeneral),
+        };
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                               vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, pre_barriers);
+        cmdbuf.copyImage(src_image, vk::ImageLayout::eTransferSrcOptimal, dst_image,
+                         vk::ImageLayout::eTransferDstOptimal, copies);
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                               vk::PipelineStageFlagBits::eAllCommands, {}, {}, {}, post_barriers);
+    });
 }
 
 u32 Surface::GetInternalBytesPerPixel() const {
@@ -1485,6 +1569,7 @@ vk::Framebuffer Surface::Framebuffer(Type type) noexcept {
 }
 
 void Surface::BlitScale(const VideoCore::TextureBlit& blit, bool up_scale) {
+    HANDHELD_SCOPE("Azahar/VK scale blit");
     const bool is_depth_stencil = pixel_format == PixelFormat::D24S8;
     if (is_depth_stencil && !traits.blit_support) {
         LOG_WARNING(Render_Vulkan, "Depth scale unsupported by hardware");

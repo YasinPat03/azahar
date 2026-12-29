@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include "common/handheld_trace.h"
 #include "common/microprofile.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -104,8 +105,9 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
       surface{CreateSurface(instance.GetInstance(), emu_window)}, next_surface{surface},
       swapchain{instance, emu_window.GetFramebufferLayout().width,
                 emu_window.GetFramebufferLayout().height, surface, low_refresh_rate_},
-      graphics_queue{instance.GetGraphicsQueue()}, present_renderpass{CreateRenderpass()},
-      vsync_enabled{Settings::values.use_vsync.GetValue()},
+      graphics_queue{instance.GetGraphicsQueue()},
+      present_queue_handle{instance.GetPresentQueue(emu_window.isSecondary())},
+      present_renderpass{CreateRenderpass()}, vsync_enabled{Settings::values.use_vsync.GetValue()},
       blit_supported{
           CanBlitToSwapchain(instance.GetPhysicalDevice(), swapchain.GetSurfaceFormat().format)},
       use_present_thread{Settings::values.async_presentation.GetValue()},
@@ -245,6 +247,8 @@ void PresentWindow::RecreateFrame(Frame* frame, u32 width, u32 height) {
 }
 
 Frame* PresentWindow::GetRenderFrame() {
+    HANDHELD_SCOPE(emu_window.isSecondary() ? "Azahar/secondary acquire"
+                                            : "Azahar/primary acquire");
     MICROPROFILE_SCOPE(Vulkan_WaitPresent);
 
     // Wait for free presentation frames
@@ -282,6 +286,11 @@ Frame* PresentWindow::GetRenderFrame() {
     return frame;
 }
 
+bool PresentWindow::IsBacklogged() {
+    std::scoped_lock lock{free_mutex};
+    return free_queue.empty();
+}
+
 void PresentWindow::Present(Frame* frame) {
     if (!use_present_thread) {
         scheduler.WaitWorker();
@@ -298,6 +307,7 @@ void PresentWindow::Present(Frame* frame) {
 }
 
 void PresentWindow::WaitPresent() {
+    HANDHELD_SCOPE(emu_window.isSecondary() ? "Azahar/secondary wait" : "Azahar/primary wait");
     if (!use_present_thread) {
         return;
     }
@@ -371,6 +381,8 @@ void PresentWindow::NotifySurfaceChanged() {
 }
 
 void PresentWindow::CopyToSwapchain(Frame* frame) {
+    HANDHELD_SCOPE(emu_window.isSecondary() ? "Azahar/secondary present"
+                                            : "Azahar/primary present");
     const auto recreate_swapchain = [&] {
 #ifdef ANDROID
         {
@@ -381,6 +393,9 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
 #endif
         std::scoped_lock submit_lock{scheduler.submit_mutex};
         graphics_queue.waitIdle();
+        if (present_queue_handle != graphics_queue) {
+            present_queue_handle.waitIdle();
+        }
         swapchain.Create(frame->width, frame->height, surface, low_refresh_rate);
     };
 
@@ -500,7 +515,9 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
         .pSignalSemaphores = &present_ready,
     };
 
-    std::scoped_lock submit_lock{scheduler.submit_mutex, recreate_surface_mutex};
+    std::unique_lock submit_lock{scheduler.submit_mutex, std::defer_lock};
+    std::unique_lock surface_lock{recreate_surface_mutex, std::defer_lock};
+    std::lock(submit_lock, surface_lock);
 
     try {
         graphics_queue.submit(submit_info, frame->present_done);
@@ -509,7 +526,11 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
         UNREACHABLE();
     }
 
-    swapchain.Present();
+    // Nothing else uses this window's own queue, so rendering can continue while presenting blocks.
+    if (present_queue_handle != graphics_queue) {
+        submit_lock.unlock();
+    }
+    swapchain.Present(present_queue_handle);
 }
 
 vk::RenderPass PresentWindow::CreateRenderpass() {

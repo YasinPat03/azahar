@@ -188,6 +188,10 @@ void EmuWindow::TouchMoved(unsigned framebuffer_x, unsigned framebuffer_y) {
     if (!touch_state->touch_pressed)
         return;
 
+    if (!framebuffer_layout.bottom_screen_enabled) {
+        TouchReleased();
+        return;
+    }
     if (!framebuffer_layout.IsWithinTouchscreen(framebuffer_x, framebuffer_y))
         std::tie(framebuffer_x, framebuffer_y) = ClipToTouchScreen(framebuffer_x, framebuffer_y);
 
@@ -196,13 +200,31 @@ void EmuWindow::TouchMoved(unsigned framebuffer_x, unsigned framebuffer_y) {
 
 void EmuWindow::UpdateCurrentFramebufferLayout(u32 width, u32 height, bool is_portrait_mode) {
     Layout::FramebufferLayout layout;
-    const Settings::LayoutOption layout_option = Settings::values.layout_option.GetValue();
+    Settings::LayoutOption layout_option = Settings::values.layout_option.GetValue();
     const Settings::StereoRenderOption stereo_option = get3DMode();
     bool render_full_stereo = (stereo_option == Settings::StereoRenderOption::SideBySideFull);
     bool is_bottom = is_secondary;
     if (Settings::values.swap_screen.GetValue())
         is_bottom = !is_bottom;
 
+#ifdef ANDROID
+    // Android reports physical surface pixels. Primary layout minima would skew touch mapping.
+    if (is_secondary) {
+        const auto eye_width = render_full_stereo ? width / 2 : width;
+        layout = Layout::AndroidSecondaryLayout(std::max(1u, eye_width), std::max(1u, height));
+        if (render_full_stereo) {
+            layout.width = width;
+        }
+        if (Settings::values.render_3d.GetValue() == Settings::StereoRenderOption::CardboardVR) {
+            layout = Layout::GetCardboardSettings(layout);
+        }
+        layout.render_3d_mode = stereo_option;
+        NotifyFramebufferLayoutChanged(layout);
+        return;
+    }
+    layout_option =
+        Layout::AndroidPrimaryLayoutOption(layout_option, secondary_display_attached.load());
+#endif
     const Settings::PortraitLayoutOption portrait_layout_option =
         Settings::values.portrait_layout_option.GetValue();
     const auto min_size = is_portrait_mode
@@ -275,11 +297,6 @@ void EmuWindow::UpdateCurrentFramebufferLayout(u32 width, u32 height, bool is_po
             break;
         }
     }
-#ifdef ANDROID
-    if (is_secondary) {
-        layout = Layout::AndroidSecondaryLayout(width, height);
-    }
-#endif
 
     if (render_full_stereo) {
         layout.width = width * 2;

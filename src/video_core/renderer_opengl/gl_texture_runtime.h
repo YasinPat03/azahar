@@ -141,6 +141,9 @@ public:
     /// Returns a copy of the upscaled texture handle, used for feedback loops.
     GLuint CopyHandle() noexcept;
 
+    /// Textures always support the R32 view that shadow maps are accessed with.
+    void EnableShadowAccess() {}
+
     /// Uploads pixel data in staging to a rectangle region of the surface texture
     void Upload(const VideoCore::BufferTextureCopy& upload, const VideoCore::StagingData& staging);
 

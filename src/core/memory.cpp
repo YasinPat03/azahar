@@ -4,7 +4,9 @@
 
 #include <array>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
+#include <new>
 #include <boost/serialization/array.hpp>
 #include <boost/serialization/binary_object.hpp>
 #include "audio_core/dsp_interface.h"
@@ -98,14 +100,33 @@ private:
     }
 };
 
+namespace {
+struct FreeDeleter {
+    void operator()(u8* ptr) const {
+        std::free(ptr);
+    }
+};
+using GuestRam = std::unique_ptr<u8[], FreeDeleter>;
+
+// calloc hands out untouched zero pages for blocks this large, so guest memory a title never uses
+// costs no host memory. make_unique would write every page up front.
+GuestRam AllocateGuestRam(std::size_t size) {
+    auto* const ptr = static_cast<u8*>(std::calloc(size, 1));
+    if (!ptr) {
+        throw std::bad_alloc();
+    }
+    return GuestRam{ptr};
+}
+} // namespace
+
 class MemorySystem::Impl {
 public:
     // Visual Studio would try to allocate these on compile time
     // if they are std::array which would exceed the memory limit.
-    std::unique_ptr<u8[]> fcram = std::make_unique<u8[]>(Memory::FCRAM_N3DS_SIZE);
-    std::unique_ptr<u8[]> vram = std::make_unique<u8[]>(Memory::VRAM_SIZE);
-    std::unique_ptr<u8[]> n3ds_extra_ram = std::make_unique<u8[]>(Memory::N3DS_EXTRA_RAM_SIZE);
-    std::unique_ptr<u8[]> dsp_ram = std::make_unique<u8[]>(Memory::DSP_RAM_SIZE);
+    GuestRam fcram = AllocateGuestRam(Memory::FCRAM_N3DS_SIZE);
+    GuestRam vram = AllocateGuestRam(Memory::VRAM_SIZE);
+    GuestRam n3ds_extra_ram = AllocateGuestRam(Memory::N3DS_EXTRA_RAM_SIZE);
+    GuestRam dsp_ram = AllocateGuestRam(Memory::DSP_RAM_SIZE);
 
     Core::System& system;
     std::shared_ptr<PageTable> current_page_table = nullptr;

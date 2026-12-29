@@ -124,7 +124,7 @@ bool Swapchain::AcquireNextImage() {
     return !needs_recreation;
 }
 
-void Swapchain::Present() {
+void Swapchain::Present(vk::Queue queue) {
     const vk::PresentInfoKHR present_info = {
         .waitSemaphoreCount = 1,
         .pWaitSemaphores = &present_ready[image_index],
@@ -135,7 +135,7 @@ void Swapchain::Present() {
 
     MICROPROFILE_SCOPE(Vulkan_Present);
     try {
-        [[maybe_unused]] vk::Result result = instance.GetPresentQueue().presentKHR(present_info);
+        [[maybe_unused]] vk::Result result = queue.presentKHR(present_info);
     } catch (vk::OutOfDateKHRError&) {
         needs_recreation = true;
         return;

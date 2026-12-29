@@ -5,6 +5,7 @@
 package org.citra.citra_emu.features.input
 
 import android.content.Context
+import android.hardware.input.InputManager
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.widget.Toast
@@ -20,7 +21,30 @@ import org.citra.citra_emu.utils.TurboHelper
 class GamepadEventHandler(
     private val screenAdjustmentUtil: ScreenAdjustmentUtil,
     private val context: Context
-) {
+) : InputManager.InputDeviceListener {
+    private val manager = context.getSystemService(Context.INPUT_SERVICE) as InputManager
+    private val inputDevices = mutableSetOf<Int>()
+    private val directions = intArrayOf(1, -1)
+    private class Stick {
+        var x = 0f
+        var y = 0f
+        var mapped = false
+    }
+    private val motionSticks = mutableMapOf<Int, Stick>()
+
+    fun resume() = manager.registerInputDeviceListener(this, null)
+
+    fun pause() {
+        manager.unregisterInputDeviceListener(this)
+        reset()
+    }
+
+    override fun onInputDeviceAdded(deviceId: Int) = Unit
+    override fun onInputDeviceChanged(deviceId: Int) = Unit
+    override fun onInputDeviceRemoved(deviceId: Int) {
+        // Native input combines controllers into one virtual pad.
+        if (deviceId in inputDevices) reset()
+    }
 
     private val hotkeyButtons = Hotkey.entries.map { it.button }
     private var hotkeyIsEnabled = false
@@ -37,9 +61,11 @@ class GamepadEventHandler(
     /** Handles the press of an input key */
     fun handleKeyPress(event: KeyEvent): Boolean {
         val key = if (event.keyCode == 0) event.scanCode else event.keyCode
-        val descriptor = event.device.descriptor
+        val descriptor = event.device?.descriptor ?: return false
         val axes = InputMappingManager.getOutAxesForKey(key)
         val buttons = InputMappingManager.getOutButtonsForKey(key)
+        if (event.repeatCount > 0) return buttons.isNotEmpty() || axes.isNotEmpty()
+        if (buttons.isNotEmpty() || axes.isNotEmpty()) inputDevices.add(event.deviceId)
         var handled = handleOutButtonsPress(buttons, descriptor)
         updateAxisStateForKeyPress(axes, true)
         handled = sendAxisState(descriptor, axes) || handled
@@ -83,7 +109,7 @@ class GamepadEventHandler(
     /** Handles the release of an input key */
     fun handleKeyRelease(event: KeyEvent): Boolean {
         val key = if (event.keyCode == 0) event.scanCode else event.keyCode
-        val descriptor = event.device.descriptor
+        val descriptor = event.device?.descriptor ?: return false
         val buttons = InputMappingManager.getOutButtonsForKey(key)
         val axes = InputMappingManager.getOutAxesForKey(key)
         var handled = handleOutButtonsRelease(buttons, descriptor)
@@ -269,7 +295,12 @@ class GamepadEventHandler(
         }
         val device = event.device ?: return false
         val descriptor = device.descriptor
-        val stickAccumulator = HashMap<Int, Pair<Float, Float>>()
+        inputDevices.add(device.id)
+        motionSticks.values.forEach {
+            it.x = 0f
+            it.y = 0f
+            it.mapped = false
+        }
 
         for (range in device.motionRanges) {
             val axis = range.axis
@@ -281,7 +312,7 @@ class GamepadEventHandler(
                 else -> 0
             }
 
-            for (dir in intArrayOf(1, -1)) {
+            for (dir in directions) {
                 // treat this movement as TWO movements: one that is the actual movement and
                 // one that is a movement to position 0 in the opposite direction. This ensures
                 // axis->button combos get correctly released.
@@ -291,26 +322,22 @@ class GamepadEventHandler(
                 // Axis to Axis mappings
                 InputMappingManager.getOutAxesForAxis(axisPair).forEach { (outAxis, outDir) ->
                     val component = GamepadHelper.getJoystickComponent(outAxis) ?: return@forEach
-                    val current =
-                        stickAccumulator.getOrDefault(component.joystickType, Pair(0f, 0f))
-                    val contribution = magnitude * outDir
-                    stickAccumulator[component.joystickType] = if (component.isVertical) {
-                        Pair(current.first, contribution + current.second)
+                    val stick = motionSticks.getOrPut(component.joystickType) { Stick() }
+                    stick.mapped = true
+                    if (component.isVertical) {
+                        stick.y += magnitude * outDir
                     } else {
-                        Pair(contribution + current.first, current.second)
+                        stick.x += magnitude * outDir
                     }
                 }
 
                 updateButtonsForAxisMovement(axisPair, magnitude, descriptor)
             }
         }
-        stickAccumulator.forEach { (outAxis, value) ->
-            NativeLibrary.onGamePadMoveEvent(
-                device.descriptor,
-                outAxis,
-                value.first,
-                value.second
-            )
+        motionSticks.forEach { (outAxis, stick) ->
+            if (stick.mapped) {
+                NativeLibrary.onGamePadMoveEvent(descriptor, outAxis, stick.x, stick.y)
+            }
         }
 
         return true
@@ -318,15 +345,16 @@ class GamepadEventHandler(
 
     // resets the axis->button and button->axis state
     fun reset() {
-        heldAxisButtons.forEach {
-            handleOutButtonsRelease(InputMappingManager.getOutButtonsForAxis(it), "")
-        }
+        inputDevices.clear()
+        hotkeyIsEnabled = false
+        hotkeyIsPressed = false
         handleOutButtonsRelease(currentlyPressedButtons.toList(), "")
         currentlyPressedButtons.clear()
         heldAxisButtons.clear()
-        if (heldKeyAxes.isNotEmpty()) {
-            sendAxisState("", heldKeyAxes.toList())
-        }
+        val affected = heldKeyAxes.toList()
         heldKeyAxes.clear()
+        if (affected.isNotEmpty()) sendAxisState("", affected)
+        motionSticks.keys.forEach { NativeLibrary.onGamePadMoveEvent("", it, 0f, 0f) }
+        motionSticks.clear()
     }
 }

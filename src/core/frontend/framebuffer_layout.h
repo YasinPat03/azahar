@@ -22,6 +22,8 @@ struct CardboardSettings {
     u32 top_screen_right_eye;
     u32 bottom_screen_right_eye;
     s32 user_x_shift;
+
+    bool operator==(const CardboardSettings&) const = default;
 };
 
 /// Describes the layout of the window framebuffer (size and top/bottom screen positions)
@@ -60,6 +62,8 @@ struct FramebufferLayout {
     static float GetAspectRatioValue(Settings::AspectRatio aspect_ratio);
 
     Settings::StereoRenderOption render_3d_mode = Settings::values.render_3d.GetValue();
+
+    bool operator==(const FramebufferLayout&) const = default;
 };
 
 /**
@@ -154,6 +158,15 @@ FramebufferLayout SeparateWindowsLayout(u32 width, u32 height, bool is_secondary
  * @param height Window framebuffer height in pixels
  */
 FramebufferLayout AndroidSecondaryLayout(u32 width, u32 height);
+
+/**
+ * Returns the layout the primary display should use on Android. With a secondary display attached,
+ * the default layout becomes a single screen so that no screen is shown twice.
+ * @param selected Layout chosen in the settings
+ * @param secondary_attached Whether a secondary display is showing the secondary layout
+ */
+Settings::LayoutOption AndroidPrimaryLayoutOption(Settings::LayoutOption selected,
+                                                  bool secondary_attached);
 
 /**
  * Factory method for constructing a custom FramebufferLayout

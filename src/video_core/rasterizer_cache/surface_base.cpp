@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <atomic>
 #include "common/alignment.h"
 #include "video_core/custom_textures/material.h"
 #include "video_core/rasterizer_cache/surface_base.h"
@@ -9,8 +10,14 @@
 
 namespace VideoCore {
 
+static u64 NextInitialModificationTick() {
+    static std::atomic<u64> generation{0};
+    return ((generation.fetch_add(1, std::memory_order_relaxed) + 1) << 32) | 1;
+}
+
 SurfaceBase::SurfaceBase(const SurfaceParams& params, const SurfaceFlagBits& initial_flag_bits)
-    : SurfaceParams{params}, flags(initial_flag_bits) {}
+    : SurfaceParams{params}, flags(initial_flag_bits),
+      modification_tick{NextInitialModificationTick()} {}
 
 SurfaceBase::~SurfaceBase() = default;
 

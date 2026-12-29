@@ -1332,6 +1332,30 @@ class SettingsFragmentPresenter(
                 )
             )
             add(
+                SwitchSetting(
+                    editingSettings,
+                    BooleanSetting.ONE_SCREEN_PER_DISPLAY,
+                    R.string.one_screen_per_display,
+                    R.string.one_screen_per_display_description,
+                    BooleanSetting.ONE_SCREEN_PER_DISPLAY.key,
+                    BooleanSetting.ONE_SCREEN_PER_DISPLAY.defaultValue,
+                    editingSettings.get(BooleanSetting.ENABLE_SECONDARY_DISPLAY)
+                )
+            )
+            add(
+                SingleChoiceSetting(
+                    editingSettings,
+                    IntSetting.SECONDARY_SCREEN_FIT,
+                    R.string.secondary_screen_fit,
+                    R.string.secondary_screen_fit_description,
+                    R.array.secondaryScreenFits,
+                    R.array.secondaryScreenFitValues,
+                    IntSetting.SECONDARY_SCREEN_FIT.key,
+                    IntSetting.SECONDARY_SCREEN_FIT.defaultValue,
+                    editingSettings.get(BooleanSetting.ENABLE_SECONDARY_DISPLAY)
+                )
+            )
+            add(
                 SingleChoiceSetting(
                     editingSettings,
                     IntSetting.ASPECT_RATIO,

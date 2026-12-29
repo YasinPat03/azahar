@@ -265,6 +265,8 @@ void Config::ReadValues() {
     ReadSetting("Layout", Settings::values.upright_screen);
     ReadSetting("Layout", Settings::values.portrait_layout_option);
     ReadSetting("Layout", Settings::values.secondary_display_layout);
+    ReadSetting("Layout", Settings::values.secondary_screen_fit);
+    ReadSetting("Layout", Settings::values.one_screen_per_display);
     ReadSetting("Layout", Settings::values.custom_portrait_top_x);
     ReadSetting("Layout", Settings::values.custom_portrait_top_y);
     ReadSetting("Layout", Settings::values.custom_portrait_top_width);

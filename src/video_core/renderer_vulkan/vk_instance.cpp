@@ -520,11 +520,19 @@ bool Instance::CreateDevice() {
     }
 #endif
 
-    static constexpr std::array<f32, 1> queue_priorities = {1.0f};
+    static constexpr std::array queue_priorities = {1.0f, 1.0f, 1.0f};
+#ifdef ANDROID
+    // Android can block inside vkQueuePresentKHR to pace a display. Presenting each window on its
+    // own queue keeps that from holding up rendering or the other display.
+    const u32 queue_count = std::min(family_properties[queue_family_index].queueCount,
+                                     static_cast<u32>(queue_priorities.size()));
+#else
+    const u32 queue_count = 1;
+#endif
 
     const vk::DeviceQueueCreateInfo queue_info = {
         .queueFamilyIndex = queue_family_index,
-        .queueCount = static_cast<u32>(queue_priorities.size()),
+        .queueCount = queue_count,
         .pQueuePriorities = queue_priorities.data(),
     };
 
@@ -722,7 +730,11 @@ bool Instance::CreateDevice() {
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
 
     graphics_queue = device->getQueue(queue_family_index, 0);
-    present_queue = device->getQueue(queue_family_index, 0);
+    for (u32 i = 0; i < present_queues.size(); i++) {
+        const u32 index = i + 1;
+        present_queues[i] =
+            index < queue_count ? device->getQueue(queue_family_index, index) : graphics_queue;
+    }
 
     CreateAllocator();
     return true;

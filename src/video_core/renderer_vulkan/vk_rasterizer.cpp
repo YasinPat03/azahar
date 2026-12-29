@@ -651,6 +651,18 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         };
         pipeline_info.dynamic_info.scissor = rect;
 
+        // The fragment shader only tests the scissor box when it excludes the pixels inside of it
+        if (regs.rasterizer.scissor_test.mode == Pica::RasterizerRegs::ScissorMode::Include) {
+            const s32 left = std::max<s32>(rect.left, scissor_x1);
+            const s32 right = std::min<s32>(rect.right, scissor_x2);
+            const s32 bottom = std::max<s32>(rect.bottom, scissor_y1);
+            const s32 top = std::min<s32>(rect.top, scissor_y2);
+            if (left >= right || bottom >= top) {
+                continue;
+            }
+            pipeline_info.dynamic_info.scissor = Common::Rectangle<u32>(left, top, right, bottom);
+        }
+
         if (accelerate) {
             succeeded = AccelerateDrawBatchInternal(is_indexed);
             if (!succeeded) {
@@ -941,6 +953,7 @@ bool RasterizerVulkan::AccelerateDisplay(const Pica::FramebufferConfig& config,
         (float)src_rect.top / (float)scaled_height, (float)src_rect.right / (float)scaled_width);
 
     screen_info.image_view = src_surface.ImageView();
+    screen_info.modification_tick = src_surface.ModificationTick();
 
     return true;
 }
