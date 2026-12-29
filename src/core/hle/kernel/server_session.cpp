@@ -25,6 +25,12 @@ void ServerSession::serialize(Archive& ar, const unsigned int) {
     ar & name;
     ar & parent;
     ar & hle_handler;
+    // Archives contain only live requests, in FIFO order, as in older saves.
+    if constexpr (Archive::is_saving::value) {
+        pending_requesting_threads.erase(pending_requesting_threads.begin(),
+                                        pending_requesting_threads.begin() + pending_head);
+    }
+    pending_head = 0;
     ar & pending_requesting_threads;
     ar & currently_handling;
     ar & mapped_buffer_context;
@@ -58,6 +64,7 @@ void ServerSession::AbortAllRequests() {
     abort(currently_handling);
 
     pending_requesting_threads.clear();
+    pending_head = 0;
     currently_handling = nullptr;
 }
 
@@ -89,8 +96,15 @@ void ServerSession::Acquire(Thread* thread) {
 
     // We are now handling the oldest request.
     ASSERT(!pending_requesting_threads.empty());
-    currently_handling = std::move(pending_requesting_threads.front());
-    pending_requesting_threads.erase(pending_requesting_threads.begin());
+    currently_handling = std::move(pending_requesting_threads[pending_head++]);
+    if (pending_head == pending_requesting_threads.size()) {
+        pending_requesting_threads.clear();
+        pending_head = 0;
+    } else if (pending_head >= 16 && pending_head >= pending_requesting_threads.size() / 2) {
+        pending_requesting_threads.erase(pending_requesting_threads.begin(),
+                                        pending_requesting_threads.begin() + pending_head);
+        pending_head = 0;
+    }
 }
 
 Result ServerSession::HandleSyncRequest(std::shared_ptr<Thread> thread) {

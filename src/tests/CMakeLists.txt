@@ -1,4 +1,5 @@
 add_executable(tests
+    performance_regressions.cpp
     common/bit_field.cpp
     common/file_util.cpp
     common/param_package.cpp

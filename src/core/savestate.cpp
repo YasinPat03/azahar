@@ -277,8 +277,11 @@ std::vector<u8> System::SaveStateBuffer() const {
     std::memcpy(header.build_version.data(), build_version.c_str(),
                 std::min(build_version.length(), sizeof(header.build_version) - 1));
 
-    std::vector<u8> result((u8*)&header, (u8*)&header + sizeof(header));
-    std::copy(buffer.begin(), buffer.end(), std::back_inserter(result));
+    std::vector<u8> result;
+    result.reserve(sizeof(header) + buffer.size());
+    const auto* bytes = reinterpret_cast<const u8*>(&header);
+    result.insert(result.end(), bytes, bytes + sizeof(header));
+    result.insert(result.end(), buffer.begin(), buffer.end());
 
     return result;
 }

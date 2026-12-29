@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <boost/container/static_vector.hpp>
 #include <boost/serialization/array.hpp>
 #include <boost/serialization/vector.hpp>
 #include "common/common_types.h"
@@ -661,7 +662,7 @@ public:
     void RasterizerMarkRegionCached(PAddr start, u32 size, bool cached);
 
     /// For a rasterizer-accessible PAddr, gets a list of all possible VAddr
-    std::vector<VAddr> PhysicalToVirtualAddressForRasterizer(PAddr addr);
+    boost::container::static_vector<VAddr, 2> PhysicalToVirtualAddressForRasterizer(PAddr addr);
 
     /// Gets a pointer to the memory region beginning at the specified physical address.
     u8* GetPhysicalPointer(PAddr address);

@@ -46,64 +46,28 @@ union ETC1Tile {
     BitField<34, 3, u64> table_index_2;
     BitField<37, 3, u64> table_index_1;
 
-    union {
-        // delta value + base value
-        BitField<40, 3, s64> db;
-        BitField<43, 5, u64> b;
-
-        BitField<48, 3, s64> dg;
-        BitField<51, 5, u64> g;
-
-        BitField<56, 3, s64> dr;
-        BitField<59, 5, u64> r;
-    } differential;
-
-    union {
-        BitField<40, 4, u64> b2;
-        BitField<44, 4, u64> b1;
-
-        BitField<48, 4, u64> g2;
-        BitField<52, 4, u64> g1;
-
-        BitField<56, 4, u64> r2;
-        BitField<60, 4, u64> r1;
-    } separate;
-
-    const Common::Vec3<u8> GetRGB(unsigned int x, unsigned int y) const {
-        int texel = 4 * x + y;
-
-        if (flip)
-            std::swap(x, y);
-
-        // Lookup base value
-        Common::Vec3<int> ret;
-        if (differential_mode) {
-            ret.r() = static_cast<int>(differential.r);
-            ret.g() = static_cast<int>(differential.g);
-            ret.b() = static_cast<int>(differential.b);
-            if (x >= 2) {
-                ret.r() += static_cast<int>(differential.dr);
-                ret.g() += static_cast<int>(differential.dg);
-                ret.b() += static_cast<int>(differential.db);
+    Common::Vec3<u8> GetRGB(unsigned int x, unsigned int y) const {
+        const unsigned texel = 4 * x + y;
+        const bool second = (flip ? y : x) >= 2;
+        // Each header byte packs both endpoints of one color channel. Decode
+        // all 256 encodings once, including the original u8 wrap for invalid deltas.
+        static constexpr auto endpoints = [] {
+            std::array<std::array<u8, 256>, 4> result{};
+            for (int byte = 0; byte < 256; ++byte) {
+                const int base = byte >> 3;
+                const int delta = ((byte & 7) ^ 4) - 4;
+                result[0][byte] = Common::Color::Convert4To8(static_cast<u8>(byte >> 4));
+                result[1][byte] = Common::Color::Convert4To8(static_cast<u8>(byte & 15));
+                result[2][byte] = Common::Color::Convert5To8(static_cast<u8>(base));
+                result[3][byte] = Common::Color::Convert5To8(static_cast<u8>(base + delta));
             }
-            ret.r() = Common::Color::Convert5To8(ret.r());
-            ret.g() = Common::Color::Convert5To8(ret.g());
-            ret.b() = Common::Color::Convert5To8(ret.b());
-        } else {
-            if (x < 2) {
-                ret.r() = Common::Color::Convert4To8(static_cast<u8>(separate.r1));
-                ret.g() = Common::Color::Convert4To8(static_cast<u8>(separate.g1));
-                ret.b() = Common::Color::Convert4To8(static_cast<u8>(separate.b1));
-            } else {
-                ret.r() = Common::Color::Convert4To8(static_cast<u8>(separate.r2));
-                ret.g() = Common::Color::Convert4To8(static_cast<u8>(separate.g2));
-                ret.b() = Common::Color::Convert4To8(static_cast<u8>(separate.b2));
-            }
-        }
-
-        // Add modifier
-        unsigned table_index =
-            static_cast<int>((x < 2) ? table_index_1.Value() : table_index_2.Value());
+            return result;
+        }();
+        const auto& colors = endpoints[2 * differential_mode.Value() + second];
+        Common::Vec3<int> ret{colors[static_cast<u8>(raw >> 56)],
+                              colors[static_cast<u8>(raw >> 48)],
+                              colors[static_cast<u8>(raw >> 40)]};
+        const auto table_index = second ? table_index_2.Value() : table_index_1.Value();
 
         int modifier = etc1_modifier_table[table_index][GetTableSubIndex(texel)];
         if (GetNegationFlag(texel))

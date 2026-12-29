@@ -963,7 +963,8 @@ MemoryRef MemorySystem::GetPhysicalRef(PAddr address) {
     return {*target_mem.backing_mem, offset_into_region};
 }
 
-std::vector<VAddr> MemorySystem::PhysicalToVirtualAddressForRasterizer(PAddr addr) {
+boost::container::static_vector<VAddr, 2> MemorySystem::PhysicalToVirtualAddressForRasterizer(
+    PAddr addr) {
     if (addr >= VRAM_PADDR && addr < VRAM_PADDR_END) {
         return {addr - VRAM_PADDR + VRAM_VADDR};
     }

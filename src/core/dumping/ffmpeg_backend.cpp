@@ -812,7 +812,7 @@ void FFmpegBackend::AddVideoFrame(VideoFrame frame) {
     event2.Set();
 }
 
-void FFmpegBackend::AddAudioFrame(AudioCore::StereoFrame16 frame) {
+void FFmpegBackend::AddAudioFrame(std::span<const std::array<s16, 2>> frame) {
     std::scoped_lock lock{audio_push_mutex};
     if (!IsDumping()) {
         return;
@@ -829,16 +829,6 @@ void FFmpegBackend::AddAudioFrame(AudioCore::StereoFrame16 frame) {
 
     audio_frame_queues[0].Push(std::move(refactored_frame[0]));
     audio_frame_queues[1].Push(std::move(refactored_frame[1]));
-}
-
-void FFmpegBackend::AddAudioSample(const std::array<s16, 2>& sample) {
-    std::scoped_lock lock{audio_push_mutex};
-    if (!IsDumping()) {
-        return;
-    }
-
-    audio_frame_queues[0].Push(VariableAudioFrame{sample[0]});
-    audio_frame_queues[1].Push(VariableAudioFrame{sample[1]});
 }
 
 void FFmpegBackend::StopDumping() {

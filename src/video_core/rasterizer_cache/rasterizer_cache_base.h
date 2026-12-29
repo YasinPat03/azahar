@@ -399,6 +399,7 @@ private:
 
     struct SentencedSurface {
         SurfaceId surface_id;
+        PAddr addr;
         u64 resource_tick; ///< Runtime resource tick when the surface was sentenced.
         u64 frame;         ///< Renderer frame when the surface was sentenced.
     };

@@ -904,7 +904,7 @@ void Room::RoomImpl::HandleChatPacket(const ENetEvent* event) {
     in_packet.IgnoreBytes(sizeof(u8)); // Ignore the message type
     std::string message;
     in_packet >> message;
-    auto CompareNetworkAddress = [event](const Member member) -> bool {
+    auto CompareNetworkAddress = [event](const Member& member) -> bool {
         return member.peer == event->peer;
     };
 

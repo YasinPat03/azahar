@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <vector>
 #include "audio_core/dsp_interface.h"
 #include "audio_core/sink.h"
@@ -20,8 +21,6 @@ namespace {
 /// Amount of CSND frames to wait until they are outputted on their own
 /// because DSP is not producing any output.
 constexpr u32 CsndFramesBeforeDspIdle = 2;
-/// Max amount of CSND pending samples.
-constexpr std::size_t MaxCsndPendingSamples = samples_per_frame * 4;
 } // namespace
 
 DspInterface::DspInterface(Core::System& system_) : system(system_) {}
@@ -85,34 +84,36 @@ void DspInterface::OutputCsndFrame(const StereoFrame16& frame) {
     }
     dsp_samples_since_csnd_frame = 0;
 
-    csnd_pending.insert(csnd_pending.end(), frame.begin(), frame.end());
+    if (csnd_begin + csnd_count + frame.size() > csnd_pending.size()) {
+        std::memmove(csnd_pending.data(), csnd_pending.data() + csnd_begin,
+                     csnd_count * sizeof(csnd_pending[0]));
+        csnd_begin = 0;
+    }
+    std::copy(frame.begin(), frame.end(), csnd_pending.begin() + csnd_begin + csnd_count);
+    csnd_count += frame.size();
 
     if (csnd_frames_without_dsp >= CsndFramesBeforeDspIdle) {
-        // The DSP is not running, CSND is the only output.
-        const std::vector<std::array<s16, 2>> samples(csnd_pending.begin(), csnd_pending.end());
-        csnd_pending.clear();
-        PushSamples(samples);
-        return;
-    }
-
-    // The two clocks may drift a little, don't let CSND fall too far behind the DSP output.
-    while (csnd_pending.size() > MaxCsndPendingSamples) {
-        csnd_pending.pop_front();
+        PushSamples(std::span{csnd_pending}.subspan(csnd_begin, csnd_count));
+        csnd_begin = csnd_count = 0;
+    } else if (csnd_count > MaxCsndPendingSamples) {
+        csnd_begin += csnd_count - MaxCsndPendingSamples;
+        csnd_count = MaxCsndPendingSamples;
     }
 }
 
 void DspInterface::MixCsnd(std::span<std::array<s16, 2>> samples) {
-    // TODO(PabloMK7): Implement SIMD mixing here if possible.
     dsp_samples_since_csnd_frame += samples.size();
-    for (auto& sample : samples) {
-        if (csnd_pending.empty()) {
-            break;
+    const auto count = std::min(csnd_count, samples.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& csnd = csnd_pending[csnd_begin + i];
+        for (std::size_t ch = 0; ch < 2; ++ch) {
+            samples[i][ch] = static_cast<s16>(std::clamp(samples[i][ch] + csnd[ch], -32768, 32767));
         }
-        const auto& csnd = csnd_pending.front();
-        for (std::size_t i = 0; i < 2; i++) {
-            sample[i] = static_cast<s16>(std::clamp(sample[i] + csnd[i], -0x8000, 0x7FFF));
-        }
-        csnd_pending.pop_front();
+    }
+    csnd_begin += count;
+    csnd_count -= count;
+    if (!csnd_count) {
+        csnd_begin = 0;
     }
 }
 
@@ -129,9 +130,7 @@ void DspInterface::PushSamples(std::span<const std::array<s16, 2>> samples) {
 
     auto video_dumper = system.GetVideoDumper();
     if (video_dumper && video_dumper->IsDumping()) {
-        for (const auto& sample : samples) {
-            video_dumper->AddAudioSample(sample);
-        }
+        video_dumper->AddAudioFrame(samples);
     }
 }
 

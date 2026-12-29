@@ -9,10 +9,6 @@
 #include <memory>
 #include "common/common_types.h"
 
-namespace soundtouch {
-class SoundTouch;
-}
-
 namespace AudioCore {
 
 class TimeStretcher {
@@ -34,7 +30,8 @@ public:
     void Flush();
 
 private:
-    std::unique_ptr<soundtouch::SoundTouch> sound_touch;
+    struct Processor;
+    std::unique_ptr<Processor> impl;
     double stretch_ratio = 1.0;
 };
 

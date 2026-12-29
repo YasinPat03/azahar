@@ -85,6 +85,7 @@ public:
     /// List of threads that are pending a response after a sync request, oldest first. They are
     /// served in that order, as on hardware.
     std::vector<std::shared_ptr<Thread>> pending_requesting_threads;
+    std::size_t pending_head = 0;
 
     /// Thread whose request is currently being handled. A request is considered "handled" when a
     /// response is sent via svcReplyAndReceive.

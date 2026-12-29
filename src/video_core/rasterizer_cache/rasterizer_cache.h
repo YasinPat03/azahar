@@ -154,6 +154,7 @@ void RasterizerCache<T>::SentenceSurface(SurfaceId surface_id) {
 #endif
     sentenced.push_back({
         .surface_id = surface_id,
+        .addr = slot_surfaces[surface_id].addr,
         .resource_tick = runtime.GetResourceTick(),
         .frame = renderer.GetCurrentFrame(),
     });
@@ -1258,7 +1259,12 @@ u64 RasterizerCache<T>::ComputeHash(const SurfaceParams& load_info, std::span<u8
         const u32 width = load_info.width;
         const u32 height = load_info.height;
         const u32 bpp = GetFormatBytesPerPixel(load_info.pixel_format);
-        auto decoded = std::vector<u8>(width * height * bpp);
+        // Hashing is synchronous. Preserve zero padding for partial tile decodes.
+        static thread_local std::vector<u8> scratch;
+        std::vector<u8> temporary;
+        const auto size = width * height * bpp;
+        auto& decoded = size <= 4 * 1024 * 1024 ? scratch : temporary;
+        decoded.assign(size, 0);
         DecodeTexture(load_info, load_info.addr, load_info.end, upload_data, decoded, false);
         return Common::ComputeHash64<Common::HashAlgo64::CityHash>(decoded.data(), decoded.size());
     } else {
@@ -1430,6 +1436,11 @@ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval inter
     const u32 flush_end = boost::icl::last_next(interval);
     ASSERT(flush_start >= surface.addr && flush_end <= surface.end);
 
+    // Reject unmapped destinations before allocating staging or waiting for the GPU.
+    MemoryRef dest_ptr = memory.GetPhysicalRef(flush_start);
+    if (!dest_ptr) [[unlikely]] {
+        return;
+    }
     const u32 download_size =
         flush_info.width * flush_info.height * surface.GetInternalBytesPerPixel();
     const auto staging = runtime.FindStaging(download_size, false);
@@ -1442,11 +1453,6 @@ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval inter
     };
     surface.Download(download, staging);
     RecordDebugTransfer(SurfaceOp::Download, surface, flush_start, flush_end, download_size);
-
-    MemoryRef dest_ptr = memory.GetPhysicalRef(flush_start);
-    if (!dest_ptr) [[unlikely]] {
-        return;
-    }
 
     const auto download_dest = dest_ptr.GetWriteBytes(flush_end - flush_start);
     EncodeTexture(flush_info, flush_start, flush_end, staging.mapped, download_dest,
@@ -1714,13 +1720,12 @@ SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
         const u64 resource_recycle_tick = runtime.GetResourceRecycleTick();
         // Try to find a matching texture in the deletion queue
         const auto it = std::find_if(sentenced.begin(), sentenced.end(), [&](const auto& entry) {
+            // Filter on the small queue entry before touching the full surface.
+            if (entry.addr != params.addr || resource_recycle_tick <= entry.resource_tick) {
+                return false;
+            }
             const Surface& surface = slot_surfaces[entry.surface_id];
-            return
-                // Only recycle the texture if:
-                // The texture-runtime allows it to be reused
-                (resource_recycle_tick > entry.resource_tick)
-                // The surface parameters match the incoming texture
-                && (surface == params)
+            return (surface == params)
                 // Its resolution scale is equal or less than the incoming texture
                 && (surface.res_scale <= params.res_scale)
                 // Its sample count is equal or less than the incoming texture

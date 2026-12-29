@@ -57,6 +57,16 @@ void DecodeADPCM(const u8* const data, const std::size_t sample_offset,
         const auto high = [](u8 byte) { return static_cast<s8>(byte) >> 4; };
         const auto low = [](u8 byte) { return static_cast<s8>(byte << 4) >> 4; };
 
+        if (nibblei == 0 && output.size() - outputi >= SAMPLES_PER_FRAME) {
+            for (std::size_t i = 1; i < FRAME_LEN; ++i) {
+                const u8 byte = frame[i];
+                decode(high(byte));
+                decode(low(byte));
+            }
+            frame += FRAME_LEN;
+            continue;
+        }
+
         const std::size_t end = std::min(SAMPLES_PER_FRAME, nibblei + (output.size() - outputi));
         if (nibblei % 2 != 0 && nibblei < end) {
             decode(low(frame[1 + nibblei / 2]));

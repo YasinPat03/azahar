@@ -102,20 +102,29 @@ void Timing::ScheduleEvent(s64 cycles_into_future, const TimingEventType* event_
     }
 }
 
+namespace {
+template <typename Queue, typename Predicate>
+void RemoveMatchingEvents(Queue& queue, Predicate matches) {
+    // Removing a suffix preserves the heap. Rebuild only if a survivor moved.
+    while (!queue.empty() && matches(queue.back())) {
+        queue.pop_back();
+    }
+    const auto first = std::remove_if(queue.begin(), queue.end(), matches);
+    if (first != queue.end()) {
+        queue.erase(first, queue.end());
+        std::make_heap(queue.begin(), queue.end(), std::greater<>());
+    }
+}
+} // namespace
+
 void Timing::UnscheduleEvent(const TimingEventType* event_type, std::uintptr_t user_data) {
     if (event_queue_locked) {
         return;
     }
-    for (auto timer : timers) {
-        auto itr = std::remove_if(
-            timer->event_queue.begin(), timer->event_queue.end(),
-            [&](const Event& e) { return e.type == event_type && e.user_data == user_data; });
-
-        // Removing random items breaks the invariant so we have to re-establish it.
-        if (itr != timer->event_queue.end()) {
-            timer->event_queue.erase(itr, timer->event_queue.end());
-            std::make_heap(timer->event_queue.begin(), timer->event_queue.end(), std::greater<>());
-        }
+    for (const auto& timer : timers) {
+        RemoveMatchingEvents(timer->event_queue, [&](const Event& e) {
+            return e.type == event_type && e.user_data == user_data;
+        });
     }
     // TODO:remove events from ts_queue
 }
@@ -124,15 +133,8 @@ void Timing::RemoveEvent(const TimingEventType* event_type) {
     if (event_queue_locked) {
         return;
     }
-    for (auto timer : timers) {
-        auto itr = std::remove_if(timer->event_queue.begin(), timer->event_queue.end(),
-                                  [&](const Event& e) { return e.type == event_type; });
-
-        // Removing random items breaks the invariant so we have to re-establish it.
-        if (itr != timer->event_queue.end()) {
-            timer->event_queue.erase(itr, timer->event_queue.end());
-            std::make_heap(timer->event_queue.begin(), timer->event_queue.end(), std::greater<>());
-        }
+    for (const auto& timer : timers) {
+        RemoveMatchingEvents(timer->event_queue, [&](const Event& e) { return e.type == event_type; });
     }
     // TODO:remove events from ts_queue
 }

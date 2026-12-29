@@ -47,21 +47,16 @@ u64 AddressArbiter::ResumeAllThreads(VAddr address) {
 }
 
 bool AddressArbiter::ResumeHighestPriorityThread(VAddr address) {
-    // Determine which threads are waiting on this address, those should be considered for wakeup.
-    auto matches_start = std::stable_partition(
-        waiting_threads.begin(), waiting_threads.end(), [address](const auto& thread) {
-            ASSERT_MSG(thread->status == ThreadStatus::WaitArb,
-                       "Inconsistent AddressArbiter state");
-            return thread->wait_address != address;
-        });
-
-    // Iterate through threads, find highest priority thread that is waiting to be arbitrated.
-    // Note: The real kernel will pick the first thread in the list if more than one have the
-    // same highest priority value. Lower priority values mean higher priority.
-    auto itr = std::min_element(matches_start, waiting_threads.end(),
-                                [](const auto& lhs, const auto& rhs) {
-                                    return lhs->current_priority < rhs->current_priority;
-                                });
+    // Only relative order within one address is observable. Strict comparison
+    // preserves the first waiter on priority ties without partitioning the list.
+    auto itr = waiting_threads.end();
+    for (auto it = waiting_threads.begin(); it != waiting_threads.end(); ++it) {
+        ASSERT_MSG((*it)->status == ThreadStatus::WaitArb, "Inconsistent AddressArbiter state");
+        if ((*it)->wait_address == address &&
+            (itr == waiting_threads.end() || (*it)->current_priority < (*itr)->current_priority)) {
+            itr = it;
+        }
+    }
 
     if (itr == waiting_threads.end()) {
         return false;
@@ -129,7 +124,10 @@ Result AddressArbiter::ArbitrateAddress(std::shared_ptr<Thread> thread, Arbitrat
         } else {
             // Resume first N threads
             for (s32 i = 0; i < value; i++) {
-                num_threads += ResumeHighestPriorityThread(address);
+                if (!ResumeHighestPriorityThread(address)) {
+                    break; // No remaining waiter can match this signal.
+                }
+                ++num_threads;
             }
         }
 

@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <numeric>
 #include <boost/serialization/array.hpp>
 #include <boost/serialization/shared_ptr.hpp>
 #include <boost/serialization/unique_ptr.hpp>
@@ -238,16 +237,16 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
             circle_pad_new_y =
                 std::clamp<s16>(input.circle_pad_y, -MAX_CIRCLEPAD_POS, MAX_CIRCLEPAD_POS);
         }
-        s16 circle_pad_x = (circle_pad_new_x +
-                            std::accumulate(circle_pad_old_x.begin(), circle_pad_old_x.end(), 0)) /
-                           CIRCLE_PAD_AVERAGING;
-        s16 circle_pad_y = (circle_pad_new_y +
-                            std::accumulate(circle_pad_old_y.begin(), circle_pad_old_y.end(), 0)) /
-                           CIRCLE_PAD_AVERAGING;
-        circle_pad_old_x.erase(circle_pad_old_x.begin());
-        circle_pad_old_x.push_back(circle_pad_new_x);
-        circle_pad_old_y.erase(circle_pad_old_y.begin());
-        circle_pad_old_y.push_back(circle_pad_new_y);
+        // The two previous readings stay in chronological order for save states.
+        static_assert(CIRCLE_PAD_AVERAGING == 3);
+        const auto average = [](std::vector<s16>& history, s16 value) {
+            const auto sum = history[0] + history[1] + value;
+            history[0] = history[1];
+            history[1] = value;
+            return static_cast<s16>(sum / CIRCLE_PAD_AVERAGING);
+        };
+        s16 circle_pad_x = average(circle_pad_old_x, circle_pad_new_x);
+        s16 circle_pad_y = average(circle_pad_old_y, circle_pad_new_y);
 
         system.Movie().HandlePadAndCircleStatus(state, circle_pad_x, circle_pad_y);
 

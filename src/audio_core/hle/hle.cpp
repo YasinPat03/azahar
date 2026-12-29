@@ -88,6 +88,7 @@ private:
 
     DspState dsp_state = DspState::Off;
     std::array<std::vector<u8>, num_dsp_pipe> pipe_data{};
+    std::array<std::size_t, num_dsp_pipe> pipe_heads{};
 
     enum class PendingStop : u8 {
         None,
@@ -126,6 +127,14 @@ private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
         ar & dsp_state;
+        // Keep the serialized representation as one vector of unread bytes per pipe.
+        if constexpr (Archive::is_saving::value) {
+            for (std::size_t i = 0; i < pipe_data.size(); ++i) {
+                auto& data = pipe_data[i];
+                data.erase(data.begin(), data.begin() + pipe_heads[i]);
+            }
+        }
+        pipe_heads.fill(0);
         ar & pipe_data;
         ar & pending_stop;
         ar & reply_frames;
@@ -202,19 +211,26 @@ std::vector<u8> DspHle::Impl::PipeRead(DspPipe pipe_number, std::size_t length) 
 
     std::vector<u8>& data = pipe_data[pipe_index];
 
-    if (length > data.size()) {
+    auto& head = pipe_heads[pipe_index];
+    const auto available = data.size() - head;
+    if (length > available) {
         LOG_WARNING(
             Audio_DSP,
             "pipe_number = {} is out of data, application requested read of {} but {} remain",
-            pipe_index, length, data.size());
-        length = static_cast<u32>(data.size());
+            pipe_index, length, available);
+        length = available;
     }
 
     if (length == 0)
         return {};
 
-    std::vector<u8> ret(data.begin(), data.begin() + length);
-    data.erase(data.begin(), data.begin() + length);
+    const auto first = data.begin() + head;
+    std::vector<u8> ret(first, first + length);
+    head += length;
+    if (head == data.size()) {
+        data.clear();
+        head = 0;
+    }
     return ret;
 }
 
@@ -226,7 +242,7 @@ size_t DspHle::Impl::GetPipeReadableSize(DspPipe pipe_number) const {
         return 0;
     }
 
-    return pipe_data[pipe_index].size();
+    return pipe_data[pipe_index].size() - pipe_heads[pipe_index];
 }
 
 void DspHle::Impl::PipeWrite(DspPipe pipe_number, std::span<const u8> buffer) {
@@ -294,6 +310,7 @@ void DspHle::Impl::PipeWrite(DspPipe pipe_number, std::span<const u8> buffer) {
             return;
         }
         const HLE::BinaryMessage response = aac_decoder->ProcessRequest(request);
+        pipe_heads[static_cast<u32>(pipe_number)] = 0;
         pipe_data[static_cast<u32>(pipe_number)].resize(sizeof(response));
         std::memcpy(pipe_data[static_cast<u32>(pipe_number)].data(), &response, sizeof(response));
 
@@ -379,6 +396,7 @@ void DspHle::Impl::Wakeup() {
 }
 
 void DspHle::Impl::ResetPipes() {
+    pipe_heads.fill(0);
     for (auto& data : pipe_data) {
         data.clear();
     }
@@ -389,6 +407,11 @@ void DspHle::Impl::WriteU16(DspPipe pipe_number, u16 value) {
 
     std::vector<u8>& data = pipe_data.at(pipe_index);
     // Little endian
+    auto& head = pipe_heads[pipe_index];
+    if (head && head >= data.size() / 2) {
+        data.erase(data.begin(), data.begin() + head);
+        head = 0;
+    }
     data.emplace_back(value & 0xFF);
     data.emplace_back(value >> 8);
 }

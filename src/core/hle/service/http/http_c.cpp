@@ -353,9 +353,15 @@ Context::ReceiveResult Context::ReceiveBody(std::size_t size,
     const std::size_t available = body_buffer.size() - body_buffer_pos;
     const std::size_t to_copy = std::min(size, available);
 
-    out.assign(body_buffer.begin() + body_buffer_pos,
-               body_buffer.begin() + body_buffer_pos + to_copy);
-    body_buffer_pos += to_copy;
+    if (transfer_finished && body_buffer_pos == 0 && to_copy == body_buffer.size()) {
+        // The final read owns the whole response. Hand off storage under the lock.
+        out.swap(body_buffer);
+        body_buffer.clear();
+    } else {
+        out.assign(body_buffer.begin() + body_buffer_pos,
+                   body_buffer.begin() + body_buffer_pos + to_copy);
+        body_buffer_pos += to_copy;
+    }
 
     // Free the memory that has already been copied to the application.
     if (body_buffer_pos == body_buffer.size()) {

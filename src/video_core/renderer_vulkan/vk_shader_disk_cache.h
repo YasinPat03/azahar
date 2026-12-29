@@ -309,6 +309,8 @@ private:
         size_t cached_file_data_start{};
         std::vector<u8> cached_file_data;
         std::atomic<size_t> next_entry_id = SIZE_MAX;
+        // Accessed only by the single append worker.
+        std::vector<u8> append_buffer;
         Common::ThreadWorker append_worker{1, "Disk Shader Cache Append Worker"};
     };
 

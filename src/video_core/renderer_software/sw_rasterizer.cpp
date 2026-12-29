@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
 #include <boost/container/static_vector.hpp>
 #include "common/logging/log.h"
 #include "common/microprofile.h"
@@ -110,10 +111,10 @@ void RasterizerSoftware::AddTriangle(const Pica::OutputVertex& v0, const Pica::O
     /**
      * Clipping a planar n-gon against a plane will remove at least 1 vertex and introduces 2 at
      * the new edge (or less in degenerate cases). As such, we can say that each clipping plane
-     * introduces at most 1 new vertex to the polygon. Since we start with a triangle and have a
-     * fixed 6 clipping planes, the maximum number of vertices of the clipped polygon is 3 + 6 = 9.
+     * introduces at most 1 new vertex to the polygon. Since we start with a triangle and have
+     * seven fixed planes and one optional custom plane, we need up to 3 + 8 vertices.
      **/
-    static constexpr std::size_t MAX_VERTICES = 9;
+    static constexpr std::size_t MAX_VERTICES = 11;
 
     boost::container::static_vector<Vertex, MAX_VERTICES> buffer_a = {v0, v1, v2};
     boost::container::static_vector<Vertex, MAX_VERTICES> buffer_b;
@@ -141,8 +142,12 @@ void RasterizerSoftware::AddTriangle(const Pica::OutputVertex& v0, const Pica::O
     }};
 
     // Simple implementation of the Sutherland-Hodgman clipping algorithm.
-    // TODO: Make this less inefficient (currently lots of useless buffering overhead happens here)
     const auto clip = [&](const ClippingEdge& edge) {
+        // An entirely inside polygon would be copied unchanged to the other buffer.
+        if (std::all_of(output_list->begin(), output_list->end(),
+                        [&](const Vertex& vertex) { return edge.IsInside(vertex); })) {
+            return;
+        }
         std::swap(input_list, output_list);
         output_list->clear();
 

@@ -159,7 +159,11 @@ private:
     bool output_paused = false;
 
     std::mutex csnd_mutex;
-    StereoBuffer16 csnd_pending;
+    // Four frames of drift plus the incoming frame before trimming.
+    static constexpr std::size_t MaxCsndPendingSamples = samples_per_frame * 4;
+    std::array<std::array<s16, 2>, MaxCsndPendingSamples + samples_per_frame> csnd_pending;
+    std::size_t csnd_begin = 0;
+    std::size_t csnd_count = 0;
     std::size_t dsp_samples_since_csnd_frame = 0;
     u32 csnd_frames_without_dsp = 0;
 

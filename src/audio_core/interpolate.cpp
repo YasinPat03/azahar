@@ -101,15 +101,25 @@ void Polyphase(State& state, SampleQueue& input, u32 step, u8 table, StereoFrame
                         [](u64 fraction, const Sample* x, std::size_t channel) { return s16{0}; });
         return;
     }
-    StepOverSamples(state, input, step, output, outputi,
-                    [filters = PolyphaseTables[table].data()](u64 fraction, const Sample* x,
-                                                              std::size_t channel) {
-                        // The phase is the top 7 bits of the fraction.
-                        const auto& taps = filters[fraction >> 17];
-                        const s32 sum = taps[0] * x[0][channel] + taps[1] * x[1][channel] +
-                                        taps[2] * x[2][channel] + taps[3] * x[3][channel];
-                        return static_cast<s16>(std::clamp<s32>(sum >> 15, -32768, 32767));
-                    });
+    const auto filter = [](const auto& taps, const Sample* x, std::size_t channel) {
+        const s32 sum = taps[0] * x[0][channel] + taps[1] * x[1][channel] +
+                        taps[2] * x[2][channel] + taps[3] * x[3][channel];
+        return static_cast<s16>(std::clamp<s32>(sum >> 15, -32768, 32767));
+    };
+    const auto& filters = PolyphaseTables[table];
+    if (step == scale_factor) {
+        // An integer step preserves the fractional phase across the entire call.
+        const auto& taps = filters[(state.fposition & scale_mask) >> 17];
+        StepOverSamples(state, input, step, output, outputi,
+                        [&](u64, const Sample* x, std::size_t channel) {
+                            return filter(taps, x, channel);
+                        });
+    } else {
+        StepOverSamples(state, input, step, output, outputi,
+                        [&](u64 fraction, const Sample* x, std::size_t channel) {
+                            return filter(filters[fraction >> 17], x, channel);
+                        });
+    }
 }
 
 std::size_t InputSamplesNeeded(const State& state, u32 step, std::size_t output_count) {

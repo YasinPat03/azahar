@@ -3,6 +3,7 @@
 // Refer to the LICENSE.txt file included.
 
 #include <algorithm>
+#include <vector>
 #include <boost/serialization/unique_ptr.hpp>
 #include "common/archives.h"
 #include "common/logging/log.h"
@@ -20,6 +21,31 @@ SERIALIZE_EXPORT_IMPL(Service::FS::File)
 SERIALIZE_EXPORT_IMPL(Service::FS::FileSessionSlot)
 
 namespace Service::FS {
+
+namespace {
+// Each write holds its buffer until the backend returns, even for nested writes.
+// Large requests are released instead of pinning them to a worker indefinitely.
+class WriteBuffer {
+public:
+    explicit WriteBuffer(std::size_t size) {
+        if (size <= MaxRetained) {
+            bytes.swap(spare);
+        }
+        bytes.resize(size);
+    }
+    ~WriteBuffer() {
+        if (bytes.capacity() <= MaxRetained && bytes.capacity() > spare.capacity()) {
+            bytes.clear();
+            bytes.swap(spare);
+        }
+    }
+    std::vector<u8> bytes;
+
+private:
+    static constexpr std::size_t MaxRetained = 256 * 1024;
+    static inline thread_local std::vector<u8> spare;
+};
+} // namespace
 
 template <class Archive>
 void File::serialize(Archive& ar, const unsigned int) {
@@ -201,7 +227,8 @@ void File::Write(Kernel::HLERequestContext& ctx) {
 
     // Do not use asynchronous fs operations here for the same reason as File::Read.
     if (!backend->AllowsCachedReads()) {
-        std::vector<u8> data(length);
+        WriteBuffer storage(length);
+        auto& data = storage.bytes;
         buffer.Read(data.data(), 0, data.size());
         ResultVal<std::size_t> written =
             backend->Write(offset, data.size(), flush, update_timestamp, data.data());
@@ -242,7 +269,8 @@ void File::Write(Kernel::HLERequestContext& ctx) {
 
     ctx.RunAsync(
         [this, async_data](Kernel::HLERequestContext& ctx) {
-            std::vector<u8> data(async_data->length);
+            WriteBuffer storage(async_data->length);
+            auto& data = storage.bytes;
             async_data->buffer->Read(data.data(), 0, data.size());
             async_data->written = backend->Write(async_data->offset, data.size(), async_data->flush,
                                                  async_data->update_timestamp, data.data());

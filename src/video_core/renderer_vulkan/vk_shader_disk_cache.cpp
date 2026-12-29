@@ -423,7 +423,8 @@ void ShaderDiskCache::CacheFile::Append(CacheEntryType type, u64 id, std::span<c
         header.type = type;
         header.id = id;
 
-        std::vector<u8> out_data(data_final.size() + headers_size);
+        auto& out_data = append_buffer;
+        out_data.resize(data_final.size() + headers_size);
         memcpy(out_data.data(), &header, sizeof(header));
         memcpy(out_data.data() + sizeof(header), data_final.data(), data_final.size());
         memcpy(out_data.data() + sizeof(header) + data_final.size(), &footer, sizeof(footer));

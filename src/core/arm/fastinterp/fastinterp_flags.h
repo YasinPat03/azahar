@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include "common/common_funcs.h"
 #include "common/common_types.h"
 
 namespace Core::FastInterp {
@@ -72,7 +73,7 @@ struct LazyFlags {
         MaterializeSlow();
     }
 
-    __attribute__((noinline)) void MaterializeSlow() {
+    CITRA_NO_INLINE void MaterializeSlow() {
         const u32 n = result >> 31;
         const u32 z = (result == 0) ? 1u : 0u;
         u32 c = 0;

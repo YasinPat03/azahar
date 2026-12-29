@@ -4,7 +4,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstring>
 #include "core/arm/fastinterp/fastinterp_types.h"
 
@@ -39,6 +41,7 @@ public:
     /// Clear all cache entries
     void Clear() {
         tags_.fill(INVALID_TAG);
+        start_pages_.reset();
         for (auto& block : blocks_) {
             block.inst_count = 0;
             block.chain_target = nullptr; // Prevent dangling pointers
@@ -53,6 +56,24 @@ public:
         // inst_count is zeroed so surviving pointers to the entry (chain
         // targets) fizzle instead of executing the stale decode.
         const u64 end_addr = static_cast<u64>(start_addr) + length;
+        // Each decoded slot spans at most 12 bytes (the longest fused ARM
+        // instruction). Include starts on the preceding page for crossing blocks.
+        // Stale bits after eviction can only cause an extra exact scan.
+        constexpr u32 max_span = MAX_BLOCK_SIZE * 12;
+        const u32 first = (start_addr > max_span ? start_addr - max_span : 0) >> 12;
+        const u32 last = static_cast<u32>(std::min<u64>(end_addr, 0xFFFFFFFFULL) >> 12);
+        if (last - first < 64) {
+            bool possible = false;
+            for (u32 page = first; page <= last; ++page) {
+                if (start_pages_[page]) {
+                    possible = true;
+                    break;
+                }
+            }
+            if (!possible) {
+                return;
+            }
+        }
         for (size_t i = 0; i < CACHE_SIZE; ++i) {
             if (tags_[i] == INVALID_TAG) {
                 continue;
@@ -96,6 +117,7 @@ public:
         u32 victim_way = GetLRUVictim(set_idx);
         BasicBlock& block = blocks_[base + victim_way];
 
+        start_pages_.set(pc >> 12);
         tags_[base + victim_way] = pc;
         block.start_pc = pc;
         block.end_pc = pc;
@@ -142,6 +164,8 @@ private:
         // All recently used, pick way 0
         return 0;
     }
+
+    std::bitset<1U << 20> start_pages_;
 
     // Tags hold the full PC, so a match needs no start_pc re-check. Split from
     // the blocks (structure-of-arrays): a 4-way set probe touches one cache

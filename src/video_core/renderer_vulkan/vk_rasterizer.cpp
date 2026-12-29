@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <type_traits>
 #include "common/alignment.h"
 #include "common/literals.h"
 #include "common/logging/log.h"
@@ -336,9 +337,25 @@ void RasterizerVulkan::SetupVertexArray() {
         if (aligned_stride == loader.byte_count) {
             std::memcpy(dst_ptr, src_ptr, data_size);
         } else {
-            for (std::size_t vertex = 0; vertex < vertex_num; vertex++) {
-                std::memcpy(dst_ptr + vertex * aligned_stride, src_ptr + vertex * loader.byte_count,
-                            loader.byte_count);
+            // Fixed sizes let the compiler inline each unaligned vertex copy.
+            const auto repack = [&](auto size) {
+                for (std::size_t vertex = 0; vertex < vertex_num; ++vertex) {
+                    std::memcpy(dst_ptr + vertex * aligned_stride, src_ptr + vertex * size, size);
+                }
+            };
+            switch (loader.byte_count) {
+            case 3:
+                repack(std::integral_constant<std::size_t, 3>{});
+                break;
+            case 6:
+                repack(std::integral_constant<std::size_t, 6>{});
+                break;
+            case 12:
+                repack(std::integral_constant<std::size_t, 12>{});
+                break;
+            default:
+                repack(static_cast<std::size_t>(loader.byte_count));
+                break;
             }
         }
 

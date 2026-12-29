@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <span>
+
 #include <string>
 #include <vector>
 #include "audio_core/audio_types.h"
@@ -30,8 +32,7 @@ public:
     virtual ~Backend();
     virtual bool StartDumping(const std::string& path, const Layout::FramebufferLayout& layout) = 0;
     virtual void AddVideoFrame(VideoFrame frame) = 0;
-    virtual void AddAudioFrame(AudioCore::StereoFrame16 frame) = 0;
-    virtual void AddAudioSample(const std::array<s16, 2>& sample) = 0;
+    virtual void AddAudioFrame(std::span<const std::array<s16, 2>> frame) = 0;
     virtual void StopDumping() = 0;
     virtual bool IsDumping() const = 0;
     virtual Layout::FramebufferLayout GetLayout() const = 0;
@@ -45,8 +46,7 @@ public:
         return false;
     }
     void AddVideoFrame(VideoFrame /*frame*/) override {}
-    void AddAudioFrame(AudioCore::StereoFrame16 /*frame*/) override {}
-    void AddAudioSample(const std::array<s16, 2>& /*sample*/) override {}
+    void AddAudioFrame(std::span<const std::array<s16, 2>> /*frame*/) override {}
     void StopDumping() override {}
     bool IsDumping() const override {
         return false;
