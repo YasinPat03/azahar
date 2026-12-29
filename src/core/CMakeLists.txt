@@ -553,7 +553,7 @@ if (ENABLE_FFMPEG)
     target_include_directories(citra_core PRIVATE ${FFMPEG_INCLUDE_DIRS})
 endif()
 
-if (ENABLE_LIBRETRO AND WIN32)
+if (ENABLE_LIBRETRO AND MINGW)
     target_link_libraries(citra_core PRIVATE atomic)
 endif()
 
