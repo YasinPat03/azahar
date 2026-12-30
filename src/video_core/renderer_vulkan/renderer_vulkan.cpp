@@ -212,6 +212,7 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout& 
 
     renderpass_cache.EndRendering();
     scheduler.Record([this, layout, framebuffer, swapchain_image, present_set, renderpass,
+                      clear_color = clear_color,
                       index = current_pipeline](vk::CommandBuffer cmdbuf) {
         if (swapchain_image) {
             const vk::ImageMemoryBarrier barrier = {
@@ -345,8 +346,9 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
         constexpr bool use_swapchain = false;
 #endif
         if (!use_swapchain && (layout.width != frame->width || layout.height != frame->height)) {
-            window.WaitPresent();
+            // Frames are queued for presentation by the worker thread, so finish its work first
             scheduler.Finish();
+            window.WaitPresent();
             window.RecreateFrame(frame, layout.width, layout.height);
         }
 

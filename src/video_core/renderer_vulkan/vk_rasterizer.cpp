@@ -145,7 +145,12 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
 RasterizerVulkan::~RasterizerVulkan() = default;
 
 void RasterizerVulkan::TickFrame() {
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO)
+    // The cache only frees resources the GPU is done with, so the worker does not need to catch up
+    scheduler.DispatchFrame();
+#else
     scheduler.WaitWorker();
+#endif
     res_cache.TickFrame();
 }
 
@@ -1159,6 +1164,8 @@ void RasterizerVulkan::SwitchDiskResources(u64 title_id) {
 
     pipeline_cache.SetAccurateMul(accurate_mul);
     pipeline_cache.SetAccurateColorTruncation(accurate_color_truncation);
+    // Switching can destroy pipelines that the worker thread has yet to bind
+    scheduler.WaitWorker();
     pipeline_cache.SwitchCache(title_id, stop_loading, switch_disk_resources_callback);
 
     if (switch_disk_resources_callback) {

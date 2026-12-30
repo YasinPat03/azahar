@@ -485,7 +485,7 @@ BlitHelper::~BlitHelper() {
 }
 
 void BindBlitState(vk::CommandBuffer cmdbuf, vk::PipelineLayout layout,
-                   const VideoCore::TextureBlit& blit, const Surface& dest) {
+                   const VideoCore::TextureBlit& blit) {
     const vk::Offset2D offset{
         .x = std::min<s32>(blit.dst_rect.left, blit.dst_rect.right),
         .y = std::min<s32>(blit.dst_rect.bottom, blit.dst_rect.top),
@@ -544,13 +544,15 @@ bool BlitHelper::BlitDepthStencil(Surface& source, Surface& dest,
     };
     renderpass_cache.BeginRendering(depth_pass);
 
-    scheduler.Record([blit, descriptor_set, &dest, this](vk::CommandBuffer cmdbuf) {
+    const vk::Pipeline depth_blit_pipeline =
+        MakeDepthStencilBlitPipeline(vk::SampleCountFlagBits::e1);
+
+    scheduler.Record([blit, descriptor_set, depth_blit_pipeline, this](vk::CommandBuffer cmdbuf) {
         const vk::PipelineLayout layout = two_textures_pipeline_layout;
 
-        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics,
-                            MakeDepthStencilBlitPipeline(vk::SampleCountFlagBits::e1));
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, depth_blit_pipeline);
         cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 0, descriptor_set, {});
-        BindBlitState(cmdbuf, layout, blit, dest);
+        BindBlitState(cmdbuf, layout, blit);
         cmdbuf.draw(3, 1, 0, 0);
     });
     scheduler.MakeDirty(StateFlags::Pipeline);
@@ -964,13 +966,13 @@ void BlitHelper::BlitMultisample(Surface& surface, const VideoCore::TextureBlit&
             static_cast<vk::SampleCountFlagBits>(surface.sample_count));
 
         scheduler.Record(
-            [blit, descriptor_set, &surface, depth_blit_pipeline, this](vk::CommandBuffer cmdbuf) {
+            [blit, descriptor_set, depth_blit_pipeline, this](vk::CommandBuffer cmdbuf) {
                 const vk::PipelineLayout layout = two_textures_pipeline_layout;
 
                 cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, depth_blit_pipeline);
                 cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, 0,
                                           descriptor_set, {});
-                BindBlitState(cmdbuf, layout, blit, surface);
+                BindBlitState(cmdbuf, layout, blit);
                 cmdbuf.draw(3, 1, 0, 0);
             });
         scheduler.MakeDirty(StateFlags::Pipeline);

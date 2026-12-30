@@ -90,6 +90,27 @@ void Scheduler::WaitWorker() {
     std::scoped_lock el{execution_mutex};
 }
 
+void Scheduler::DispatchFrame() {
+    if (!use_worker_thread) {
+        return;
+    }
+
+    MICROPROFILE_SCOPE(Vulkan_WaitForWorker);
+    const u64 frame = ++dispatched_frames;
+    Record([this, frame](vk::CommandBuffer) {
+        executed_frames.store(frame, std::memory_order_release);
+        executed_frames.notify_one();
+    });
+    // Presentation depends on this too, as frames are queued for it by the worker thread
+    DispatchWork();
+
+    u64 executed = executed_frames.load(std::memory_order_acquire);
+    while (executed + 1 < frame) {
+        executed_frames.wait(executed, std::memory_order_acquire);
+        executed = executed_frames.load(std::memory_order_acquire);
+    }
+}
+
 void Scheduler::Wait(u64 tick) {
     if (tick >= master_semaphore->CurrentTick()) {
         // Make sure we are not waiting for the current tick without signalling

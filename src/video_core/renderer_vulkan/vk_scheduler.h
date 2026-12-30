@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -40,6 +41,10 @@ public:
     /// Waits for the worker thread to finish executing everything. After this function returns it's
     /// safe to touch worker resources.
     void WaitWorker();
+
+    /// Sends the work of the frame to the worker thread, which may stay up to one frame behind.
+    /// Does not make it safe to touch worker resources.
+    void DispatchFrame();
 
     /// Waits for the given tick to trigger on the GPU.
     void Wait(u64 tick);
@@ -206,6 +211,8 @@ private:
     std::mutex reserve_mutex;
     std::mutex queue_mutex;
     std::condition_variable_any event_cv;
+    u64 dispatched_frames{};
+    std::atomic<u64> executed_frames{};
     std::jthread worker_thread;
     bool use_worker_thread;
 };
