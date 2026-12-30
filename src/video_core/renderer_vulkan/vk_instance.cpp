@@ -661,6 +661,12 @@ bool Instance::CreateDevice() {
     if (has_vertex_input_dynamic_state) {
         FEAT_SET(vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT, vertexInputDynamicState,
                  vertex_input_dynamic_state)
+
+        loses_vertex_input_on_pipeline_change = is_qualcomm && vertex_input_dynamic_state;
+        if (loses_vertex_input_on_pipeline_change) {
+            LOG_INFO(Render_Vulkan, "Setting the vertex input again on pipeline changes because it "
+                                    "is being lost on Qualcomm drivers");
+        }
     } else {
         device_chain.unlink<vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT>();
     }

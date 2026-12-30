@@ -159,6 +159,11 @@ public:
         return vertex_input_dynamic_state;
     }
 
+    /// Returns true when the driver loses the dynamic vertex input when a new pipeline is bound
+    bool LosesVertexInputOnPipelineChange() const {
+        return loses_vertex_input_on_pipeline_change;
+    }
+
     /// Returns true when the color blend equation can be dynamic (VK_EXT_extended_dynamic_state3)
     bool IsDynamicBlendEquationSupported() const {
         return dynamic_blend_equation;
@@ -384,6 +389,7 @@ protected:
     bool loses_blend_state_on_colorless_pipeline{};
     bool dynamic_blend_equation{};
     bool vertex_input_dynamic_state{};
+    bool loses_vertex_input_on_pipeline_change{};
     bool dynamic_color_write_mask{};
     bool custom_border_color{};
     bool index_type_uint8{};

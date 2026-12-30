@@ -549,9 +549,14 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
             }
         }
 
+        // Qualcomm drivers lose the vertex input after a pipeline change, which made some draws
+        // invisible or drew them with wrong colors, so set it again after binding a new pipeline
+        const bool reset_vertex_input =
+            is_dirty || (pipeline_dirty && instance.LosesVertexInputOnPipelineChange());
+
         if (instance.IsVertexInputDynamicStateSupported() &&
             (std::memcmp(&vertex_layout, &current_vertex_layout, sizeof(VertexLayout)) != 0 ||
-             is_dirty)) {
+             reset_vertex_input)) {
             const VertexInputState vertex_input = MakeVertexInputState(instance, vertex_layout);
             cmdbuf.setVertexInputEXT(vertex_input.binding_count, vertex_input.bindings.data(),
                                      vertex_input.attribute_count, vertex_input.attributes.data());
