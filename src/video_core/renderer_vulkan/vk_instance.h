@@ -164,6 +164,11 @@ public:
         return loses_vertex_input_on_pipeline_change;
     }
 
+    /// Returns true when the driver takes hundreds of milliseconds to build some pipelines
+    bool HasSlowPipelineBuilds() const {
+        return has_slow_pipeline_builds;
+    }
+
     /// Returns true when the color blend equation can be dynamic (VK_EXT_extended_dynamic_state3)
     bool IsDynamicBlendEquationSupported() const {
         return dynamic_blend_equation;
@@ -390,6 +395,7 @@ protected:
     bool dynamic_blend_equation{};
     bool vertex_input_dynamic_state{};
     bool loses_vertex_input_on_pipeline_change{};
+    bool has_slow_pipeline_builds{};
     bool dynamic_color_write_mask{};
     bool custom_border_color{};
     bool index_type_uint8{};

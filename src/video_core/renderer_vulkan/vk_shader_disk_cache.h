@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <map>
 #include <mutex>
 #include <optional>
 #include <unordered_set>
@@ -44,6 +45,15 @@ public:
         const Pica::RegsInternal& regs);
 
     GraphicsPipeline* GetPipeline(const PipelineInfo& info);
+
+    /**
+     * Some games use a single huge vertex shader for everything, with bool uniforms to select what
+     * it does, and drivers can take most of a second to build its pipelines. This returns a
+     * pipeline that only works with the current bool uniforms, which is built a lot faster, to draw
+     * with while the actual pipeline is built in the background.
+     * @return nullptr if it is better to wait for the actual pipeline.
+     */
+    GraphicsPipeline* GetStandInPipeline(const PipelineInfo& info, GraphicsPipeline& pipeline);
 
     /// Waits until the pipelines queued while loading the cache are built
     void WaitLoadCachedPipelines();
@@ -358,6 +368,17 @@ private:
     std::unordered_map<u64, Shader> programmable_vertex_cache;
     std::unordered_map<u64, VertexProgram> programmable_vertex_map;
     std::unordered_set<u64> known_vertex_programs;
+
+    // Vertex shader of the current draw
+    Pica::Shader::Generator::PicaVSConfig current_vs_config{};
+    const Pica::ShaderSetup* current_vs_setup{};
+
+    // Bool uniforms used by each vertex program
+    std::unordered_map<u64, u16> used_bool_uniforms;
+    // Vertex shaders for a set of bool uniforms. They are null if the program does not support it.
+    std::map<std::pair<u64, u16>, std::unique_ptr<Shader>> stand_in_shaders;
+    std::map<std::pair<GraphicsPipeline*, u16>, std::unique_ptr<GraphicsPipeline>>
+        stand_in_pipelines;
 
     std::unordered_map<u64, Shader> fragment_shaders;
     // Fragment shader of each register state, to prevent normalizing on every draw

@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include "common/hash.h"
 #include "video_core/pica/regs_rasterizer.h"
 
@@ -161,6 +163,9 @@ struct ExtraVSConfig {
 
     // Load operations to apply to the input vertex data
     std::array<AttribLoadFlags, 16> load_flags;
+
+    // When set, the shader only works with this mask of bool uniforms, but drivers build it faster
+    std::optional<u16> known_bool_uniforms;
 };
 
 /**

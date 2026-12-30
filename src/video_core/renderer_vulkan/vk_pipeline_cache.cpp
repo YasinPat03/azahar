@@ -2,6 +2,9 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 #include <boost/container/static_vector.hpp>
 
 #include "common/common_paths.h"
@@ -10,6 +13,7 @@
 #include "common/microprofile.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
+#include "common/thread.h"
 #include "core/core.h"
 #include "core/loader/loader.h"
 #include "video_core/pica/shader_setup.h"
@@ -30,6 +34,16 @@ using Pica::Shader::FSConfig;
 MICROPROFILE_DEFINE(Vulkan_Bind, "Vulkan", "Pipeline Bind", MP_RGB(192, 32, 32));
 
 namespace Vulkan {
+
+/// Lets the threads that run the game go first
+static void LowerCurrentThreadPriority() {
+#ifdef __linux__
+    // This only changes the current thread on Linux
+    setpriority(PRIO_PROCESS, 0, 10);
+#else
+    Common::SetCurrentThreadPriority(Common::ThreadPriority::Low);
+#endif
+}
 
 u32 AttribBytes(Pica::PipelineRegs::VertexAttributeFormat format, u32 size) {
     switch (format) {
@@ -89,6 +103,7 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
       num_worker_threads{std::max(std::thread::hardware_concurrency(), 2U) / 2},
       pipeline_workers{num_worker_threads, "Pipeline workers"},
       shader_workers{num_worker_threads, "Shader workers"},
+      background_worker{1, "Background pipeline worker"},
       descriptor_heaps{
           DescriptorHeap{instance, scheduler.GetMasterSemaphore(), BUFFER_BINDINGS, 32},
           DescriptorHeap{instance, scheduler.GetMasterSemaphore(), TEXTURE_BINDINGS<1>},
@@ -131,6 +146,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
     }
 
     BuildLayout();
+
+    if (instance.HasSlowPipelineBuilds()) {
+        stand_in_pipeline_cache = instance.GetDevice().createPipelineCacheUnique({});
+        background_worker.QueueWork([] { LowerCurrentThreadPriority(); });
+    }
 }
 
 void PipelineCache::BuildLayout() {
@@ -149,6 +169,7 @@ void PipelineCache::BuildLayout() {
 }
 
 PipelineCache::~PipelineCache() {
+    CancelBackgroundBuilds();
     pipeline_workers.WaitForRequests();
     shader_workers.WaitForRequests();
     SaveDriverPipelineDiskCache();
@@ -156,6 +177,7 @@ PipelineCache::~PipelineCache() {
 
 void PipelineCache::LoadCache(const std::atomic_bool& stop_loading,
                               const VideoCore::DiskResourceLoadCallback& callback) {
+    CancelBackgroundBuilds();
     const bool flag_set = SetCacheLoadFlag(GetProgramID());
     LoadDriverPipelineDiskCache(stop_loading, callback);
     LoadDiskCache(stop_loading, callback);
@@ -172,6 +194,9 @@ void PipelineCache::SwitchCache(u64 title_id, const std::atomic_bool& stop_loadi
                   title_id);
         return;
     }
+
+    // The pipelines built in the background use the caches that are replaced here
+    CancelBackgroundBuilds();
 
     // Make sure we have a valid pipeline cache before switching
     if (!driver_pipeline_cache) {
@@ -200,6 +225,12 @@ void PipelineCache::SwitchCache(u64 title_id, const std::atomic_bool& stop_loadi
     if (flag_set) {
         QueueClearCacheLoadFlag(title_id);
     }
+}
+
+void PipelineCache::CancelBackgroundBuilds() {
+    cancel_background_builds = true;
+    background_worker.WaitForRequests();
+    cancel_background_builds = false;
 }
 
 bool PipelineCache::LoadCacheCrashed(u64 title_id) const {
@@ -415,9 +446,15 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
         info.state.shader_ids[i] = shader_hashes[i];
     }
 
-    GraphicsPipeline* const pipeline = curr_disk_cache->GetPipeline(info);
-    if (!pipeline->IsDone() && !pipeline->TryBuild(wait_built)) {
-        return false;
+    GraphicsPipeline* pipeline = curr_disk_cache->GetPipeline(info);
+    if (!pipeline->IsDone()) {
+        if (GraphicsPipeline* const stand_in =
+                curr_disk_cache->GetStandInPipeline(info, *pipeline)) {
+            pipeline = stand_in;
+        }
+        if (!pipeline->IsDone() && !pipeline->TryBuild(wait_built)) {
+            return false;
+        }
     }
 
     const bool is_dirty = scheduler.IsStateDirty(StateFlags::Pipeline);

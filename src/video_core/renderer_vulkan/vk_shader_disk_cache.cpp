@@ -13,6 +13,7 @@
 #include "video_core/renderer_vulkan/vk_shader_disk_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
+#include "video_core/shader/generator/glsl_shader_decompiler.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
 #include "video_core/shader/generator/shader_gen.h"
 #include "video_core/shader/generator/spv_fs_shader_gen.h"
@@ -96,6 +97,8 @@ ShaderDiskCache::UseProgrammableVertexShader(const Pica::RegsInternal& regs,
     }
 
     const auto config_hash = config.Hash();
+    current_vs_config = config;
+    current_vs_setup = &setup;
 
     const auto [iter_config, new_config] = programmable_vertex_map.try_emplace(config_hash);
     if (new_config) {
@@ -259,7 +262,7 @@ GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
             parent.UseTrivialGeometryShader();
         }
         it.value() = std::make_unique<GraphicsPipeline>(
-            parent.instance, parent.renderpass_cache, info, *parent.driver_pipeline_cache,
+            parent.instance, parent.renderpass_cache, info, parent.driver_pipeline_cache,
             *parent.pipeline_layout, parent.current_shaders, &parent.pipeline_workers);
     }
 
@@ -275,6 +278,70 @@ GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
     }
 
     return it.value().get();
+}
+
+GraphicsPipeline* ShaderDiskCache::GetStandInPipeline(const PipelineInfo& info,
+                                                      GraphicsPipeline& pipeline) {
+    // The driver can round differently in the two pipelines, and which one is used depends on how
+    // long the builds take, so this is not deterministic
+    const u64 program_id = parent.vertex_program_id;
+    if (!parent.instance.HasSlowPipelineBuilds() || program_id == 0 ||
+        Settings::values.deterministic_async_operations) {
+        return nullptr;
+    }
+
+    // Programs that don't use bool uniforms would not be built much faster
+    const auto [iter_used, new_program] = used_bool_uniforms.try_emplace(program_id);
+    if (new_program) {
+        iter_used->second = GLSL::GetUsedBoolUniforms(current_vs_setup->GetProgramCode(),
+                                                      current_vs_config.state.main_offset);
+    }
+    if (iter_used->second == 0 || pipeline.TryBuildCached()) {
+        return nullptr;
+    }
+
+    u16 bool_uniforms = 0;
+    for (std::size_t i = 0; i < current_vs_setup->uniforms.b.size(); i++) {
+        bool_uniforms |= static_cast<u16>(current_vs_setup->uniforms.b[i] << i);
+    }
+    bool_uniforms &= iter_used->second;
+
+    const auto [iter_shader, new_shader] =
+        stand_in_shaders.try_emplace(std::make_pair(program_id, bool_uniforms));
+    if (new_shader) {
+        ExtraVSConfig extra_config = parent.CalcExtraConfig(current_vs_config);
+        extra_config.known_bool_uniforms = bool_uniforms;
+        std::string program =
+            GLSL::GenerateVertexShader(*current_vs_setup, current_vs_config, extra_config);
+        if (!program.empty()) {
+            iter_shader->second = std::make_unique<Shader>(parent.instance);
+            Shader& shader = *iter_shader->second;
+            shader.program = std::move(program);
+            parent.shader_workers.QueueWork([device = parent.instance.GetDevice(), &shader] {
+                shader.module = CompileSPV(
+                    CompileGLSL(shader.program, vk::ShaderStageFlagBits::eVertex), device);
+                shader.program.clear();
+                shader.MarkDone();
+            });
+        }
+    }
+    if (!iter_shader->second) {
+        return nullptr;
+    }
+
+    pipeline.BuildInBackground(parent.background_worker, parent.shader_workers,
+                               parent.cancel_background_builds);
+
+    auto& stand_in = stand_in_pipelines[std::make_pair(&pipeline, bool_uniforms)];
+    if (!stand_in) {
+        auto shaders = parent.current_shaders;
+        shaders[ProgramType::VS] = iter_shader->second.get();
+        // The pipeline workers can be busy with cached pipelines for a while after the game starts
+        stand_in = std::make_unique<GraphicsPipeline>(
+            parent.instance, parent.renderpass_cache, info, parent.stand_in_pipeline_cache,
+            *parent.pipeline_layout, shaders, &parent.shader_workers);
+    }
+    return stand_in.get();
 }
 
 void ShaderDiskCache::WaitLoadCachedPipelines() {
@@ -1477,7 +1544,7 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
 
             auto [it_pl, _] = graphics_pipelines.try_emplace(pl_hash_opt);
             it_pl.value() = std::make_unique<GraphicsPipeline>(
-                parent.instance, parent.renderpass_cache, info, *parent.driver_pipeline_cache,
+                parent.instance, parent.renderpass_cache, info, parent.driver_pipeline_cache,
                 *parent.pipeline_layout, shaders, &parent.pipeline_workers);
 
             // The cached shaders are compiled above, so a pipeline that is not built yet was queued

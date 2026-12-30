@@ -329,12 +329,23 @@ struct Shader : public Common::AsyncHandle {
 class GraphicsPipeline : public Common::AsyncHandle {
 public:
     explicit GraphicsPipeline(const Instance& instance, RenderManager& renderpass_cache,
-                              const PipelineInfo& info, vk::PipelineCache pipeline_cache,
+                              const PipelineInfo& info,
+                              const vk::UniquePipelineCache& pipeline_cache,
                               vk::PipelineLayout layout, std::array<Shader*, 3> stages,
                               Common::ThreadWorker* worker);
     ~GraphicsPipeline();
 
     bool TryBuild(bool wait_built);
+
+    /// Builds the pipeline if the driver can provide it quickly
+    bool TryBuildCached();
+
+    /**
+     * Queues the pipeline to be built by a worker while another worker has nothing to do, unless it
+     * already is in a queue. If cancel is set by then, the pipeline goes back to not being queued.
+     */
+    void BuildInBackground(Common::ThreadWorker& background_worker,
+                           Common::ThreadWorker& urgent_worker, const std::atomic_bool& cancel);
 
     bool Build(bool fail_on_compile_required = false);
 
@@ -349,7 +360,7 @@ private:
 
     vk::UniquePipeline pipeline;
     vk::PipelineLayout pipeline_layout;
-    vk::PipelineCache pipeline_cache;
+    const vk::UniquePipelineCache& pipeline_cache;
 
     PipelineInfo info;
     std::array<Shader*, 3> stages;

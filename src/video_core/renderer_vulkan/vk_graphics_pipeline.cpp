@@ -157,7 +157,8 @@ Shader::~Shader() {
 }
 
 GraphicsPipeline::GraphicsPipeline(const Instance& instance_, RenderManager& renderpass_cache_,
-                                   const PipelineInfo& info_, vk::PipelineCache pipeline_cache_,
+                                   const PipelineInfo& info_,
+                                   const vk::UniquePipelineCache& pipeline_cache_,
                                    vk::PipelineLayout layout_, std::array<Shader*, 3> stages_,
                                    Common::ThreadWorker* worker_)
     : instance{instance_}, renderpass_cache{renderpass_cache_}, worker{worker_},
@@ -180,7 +181,7 @@ bool GraphicsPipeline::TryBuild(bool wait_built) {
     }
 
     // Ask the driver if it can give us the pipeline quickly.
-    if (!shaders_pending && instance.IsPipelineCreationCacheControlSupported() && Build(true)) {
+    if (TryBuildCached()) {
         return true;
     }
 
@@ -188,6 +189,30 @@ bool GraphicsPipeline::TryBuild(bool wait_built) {
     worker->QueueWork([this] { Build(); });
     is_pending = true;
     return wait_built;
+}
+
+bool GraphicsPipeline::TryBuildCached() {
+    const bool shaders_done = std::all_of(
+        stages.begin(), stages.end(), [](Shader* shader) { return !shader || shader->IsDone(); });
+    return !is_pending && shaders_done && instance.IsPipelineCreationCacheControlSupported() &&
+           Build(true);
+}
+
+void GraphicsPipeline::BuildInBackground(Common::ThreadWorker& background_worker,
+                                         Common::ThreadWorker& urgent_worker,
+                                         const std::atomic_bool& cancel) {
+    if (is_pending) {
+        return;
+    }
+    is_pending = true;
+    background_worker.QueueWork([this, &urgent_worker, &cancel] {
+        urgent_worker.WaitForRequests();
+        if (cancel) {
+            is_pending = false;
+        } else {
+            Build();
+        }
+    });
 }
 
 bool GraphicsPipeline::Build(bool fail_on_compile_required) {
@@ -361,7 +386,7 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
         pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;
     }
 
-    auto result = instance.GetDevice().createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+    auto result = instance.GetDevice().createGraphicsPipelineUnique(*pipeline_cache, pipeline_info);
     if (result.result == vk::Result::eSuccess) {
         pipeline = std::move(result.value);
     } else if (result.result == vk::Result::eErrorPipelineCompileRequiredEXT) {

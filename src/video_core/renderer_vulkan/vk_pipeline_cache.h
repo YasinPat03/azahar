@@ -116,6 +116,10 @@ public:
 private:
     friend ShaderDiskCache;
 
+    /// Stops building pipelines in the background. They are queued again the next time they are
+    /// used.
+    void CancelBackgroundBuilds();
+
     /// Loads the driver pipeline cache
     void LoadDriverPipelineDiskCache(const std::atomic_bool& stop_loading = std::atomic_bool{false},
                                      const VideoCore::DiskResourceLoadCallback& callback = {});
@@ -167,10 +171,13 @@ private:
     Pica::Shader::Profile profile{};
     bool accurate_color_truncation{};
     vk::UniquePipelineCache driver_pipeline_cache;
+    vk::UniquePipelineCache stand_in_pipeline_cache; ///< Not saved to disk
     vk::UniquePipelineLayout pipeline_layout;
     std::size_t num_worker_threads;
     Common::ThreadWorker pipeline_workers;
     Common::ThreadWorker shader_workers;
+    std::atomic_bool cancel_background_builds{};
+    Common::ThreadWorker background_worker;
     PipelineInfo current_info{};
     GraphicsPipeline* current_pipeline{};
     std::array<DescriptorHeap, NumDescriptorHeaps> descriptor_heaps;

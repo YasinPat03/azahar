@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <optional>
 #include <string_view>
 #include <fmt/format.h>
 
@@ -206,13 +207,26 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
         return "";
     };
 
-    auto program_source =
-        DecompileProgram(setup.GetProgramCode(), setup.GetSwizzleData(), config.state.main_offset,
-                         get_input_reg, get_output_reg, extra.sanitize_mul);
-
-    if (program_source.empty()) {
-        return "";
+    // The registers are local to main when the program is inlined
+    std::optional<InlinedProgram> inlined_program;
+    std::string program_source;
+    if (extra.known_bool_uniforms) {
+        inlined_program = DecompileInlinedProgram(
+            setup.GetProgramCode(), setup.GetSwizzleData(), config.state.main_offset,
+            *extra.known_bool_uniforms, get_input_reg, get_output_reg, extra.sanitize_mul);
+        if (!inlined_program) {
+            return "";
+        }
+    } else {
+        program_source = DecompileProgram(setup.GetProgramCode(), setup.GetSwizzleData(),
+                                          config.state.main_offset, get_input_reg, get_output_reg,
+                                          extra.sanitize_mul);
+        if (program_source.empty()) {
+            return "";
+        }
     }
+    std::string registers;
+    std::string& register_source = inlined_program ? registers : out;
 
     // input attributes declaration
     for (std::size_t i = 0; i < used_regs.size(); ++i) {
@@ -221,10 +235,13 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
             const std::string_view prefix = MakeLoadPrefix(flags);
             out +=
                 fmt::format("layout(location = {0}) in {1}vec4 vs_in_typed_reg{0};\n", i, prefix);
-            out += fmt::format("vec4 vs_in_reg{0};\n", i);
+            register_source += fmt::format("vec4 vs_in_reg{0};\n", i);
         }
     }
     out += '\n';
+
+    // Writes the outputs of the shader
+    std::string emit_source;
 
     if (extra.use_geometry_shader) {
         // output attributes declaration
@@ -234,13 +251,15 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
             }
             out += fmt::format("out vec4 vs_out_attr{};\n", i);
         }
-        out += "void EmitVtx() {}\n";
+        if (!inlined_program) {
+            out += "void EmitVtx() {}\n";
+        }
     } else {
         out += GetVertexInterfaceDeclaration(true, extra.use_clip_planes, separable_shader);
 
         // output attributes declaration
         for (u32 i = 0; i < config.state.num_outputs; ++i) {
-            out += fmt::format("vec4 vs_out_attr{};\n", i);
+            register_source += fmt::format("vec4 vs_out_attr{};\n", i);
         }
 
         const auto semantic_maps = config.state.gs_state.GetSemanticMaps();
@@ -256,57 +275,69 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
             return "1.0";
         };
 
-        out += "vec4 GetVertexQuaternion() {\n";
-        out += "    return vec4(" + semantic(VSOutputAttributes::QUATERNION_X) + ", " +
-               semantic(VSOutputAttributes::QUATERNION_Y) + ", " +
-               semantic(VSOutputAttributes::QUATERNION_Z) + ", " +
-               semantic(VSOutputAttributes::QUATERNION_W) + ");\n";
-        out += "}\n\n";
-
-        out += "void EmitVtx() {\n";
-        out += "    vec4 vtx_pos = vec4(" + semantic(VSOutputAttributes::POSITION_X) + ", " +
-               semantic(VSOutputAttributes::POSITION_Y) + ", " +
-               semantic(VSOutputAttributes::POSITION_Z) + ", " +
-               semantic(VSOutputAttributes::POSITION_W) + ");\n";
-        out += "    vtx_pos = SanitizeVertex(vtx_pos);\n";
-        out += "    if (flip_viewport) {\n";
-        out += "        vtx_pos.y = -vtx_pos.y;\n";
-        out += "    }\n";
-        out += PositionOutput;
-        if (extra.use_clip_planes) {
-            out += "    gl_ClipDistance[0] = -vtx_pos.z;\n"; // fixed PICA clipping plane z <= 0
-            out += "    if (enable_clip1) {\n";
-            out += "        gl_ClipDistance[1] = dot(clip_coef, vtx_pos);\n";
-            out += "    } else {\n";
-            out += "        gl_ClipDistance[1] = 0.0;\n";
-            out += "    }\n\n";
+        const std::string quaternion = "vec4(" + semantic(VSOutputAttributes::QUATERNION_X) + ", " +
+                                       semantic(VSOutputAttributes::QUATERNION_Y) + ", " +
+                                       semantic(VSOutputAttributes::QUATERNION_Z) + ", " +
+                                       semantic(VSOutputAttributes::QUATERNION_W) + ")";
+        if (!inlined_program) {
+            out += "vec4 GetVertexQuaternion() {\n";
+            out += "    return " + quaternion + ";\n";
+            out += "}\n\n";
         }
 
-        out += "    normquat = GetVertexQuaternion();\n";
-        out += "    vec4 vtx_color = vec4(" + semantic(VSOutputAttributes::COLOR_R) + ", " +
-               semantic(VSOutputAttributes::COLOR_G) + ", " +
-               semantic(VSOutputAttributes::COLOR_B) + ", " +
-               semantic(VSOutputAttributes::COLOR_A) + ");\n";
-        out += "    primary_color = min(abs(vtx_color), vec4(1.0));\n\n";
+        emit_source += "    vec4 vtx_pos = vec4(" + semantic(VSOutputAttributes::POSITION_X) +
+                       ", " + semantic(VSOutputAttributes::POSITION_Y) + ", " +
+                       semantic(VSOutputAttributes::POSITION_Z) + ", " +
+                       semantic(VSOutputAttributes::POSITION_W) + ");\n";
+        emit_source += "    vtx_pos = SanitizeVertex(vtx_pos);\n";
+        emit_source += "    if (flip_viewport) {\n";
+        emit_source += "        vtx_pos.y = -vtx_pos.y;\n";
+        emit_source += "    }\n";
+        emit_source += PositionOutput;
+        if (extra.use_clip_planes) {
+            emit_source +=
+                "    gl_ClipDistance[0] = -vtx_pos.z;\n"; // fixed PICA clipping plane z <= 0
+            emit_source += "    if (enable_clip1) {\n";
+            emit_source += "        gl_ClipDistance[1] = dot(clip_coef, vtx_pos);\n";
+            emit_source += "    } else {\n";
+            emit_source += "        gl_ClipDistance[1] = 0.0;\n";
+            emit_source += "    }\n\n";
+        }
 
-        out += "    texcoord0 = vec2(" + semantic(VSOutputAttributes::TEXCOORD0_U) + ", " +
-               semantic(VSOutputAttributes::TEXCOORD0_V) + ");\n";
-        out += "    texcoord1 = vec2(" + semantic(VSOutputAttributes::TEXCOORD1_U) + ", " +
-               semantic(VSOutputAttributes::TEXCOORD1_V) + ");\n\n";
+        emit_source += "    normquat = " +
+                       (inlined_program ? quaternion : std::string("GetVertexQuaternion()")) +
+                       ";\n";
+        emit_source += "    vec4 vtx_color = vec4(" + semantic(VSOutputAttributes::COLOR_R) + ", " +
+                       semantic(VSOutputAttributes::COLOR_G) + ", " +
+                       semantic(VSOutputAttributes::COLOR_B) + ", " +
+                       semantic(VSOutputAttributes::COLOR_A) + ");\n";
+        emit_source += "    primary_color = min(abs(vtx_color), vec4(1.0));\n\n";
 
-        out += "    texcoord0_w = " + semantic(VSOutputAttributes::TEXCOORD0_W) + ";\n";
-        out += "    view = vec3(" + semantic(VSOutputAttributes::VIEW_X) + ", " +
-               semantic(VSOutputAttributes::VIEW_Y) + ", " + semantic(VSOutputAttributes::VIEW_Z) +
-               ");\n\n";
+        emit_source += "    texcoord0 = vec2(" + semantic(VSOutputAttributes::TEXCOORD0_U) + ", " +
+                       semantic(VSOutputAttributes::TEXCOORD0_V) + ");\n";
+        emit_source += "    texcoord1 = vec2(" + semantic(VSOutputAttributes::TEXCOORD1_U) + ", " +
+                       semantic(VSOutputAttributes::TEXCOORD1_V) + ");\n\n";
 
-        out += "    texcoord2 = vec2(" + semantic(VSOutputAttributes::TEXCOORD2_U) + ", " +
-               semantic(VSOutputAttributes::TEXCOORD2_V) + ");\n\n";
-        out += "}\n";
+        emit_source += "    texcoord0_w = " + semantic(VSOutputAttributes::TEXCOORD0_W) + ";\n";
+        emit_source += "    view = vec3(" + semantic(VSOutputAttributes::VIEW_X) + ", " +
+                       semantic(VSOutputAttributes::VIEW_Y) + ", " +
+                       semantic(VSOutputAttributes::VIEW_Z) + ");\n\n";
+
+        emit_source += "    texcoord2 = vec2(" + semantic(VSOutputAttributes::TEXCOORD2_U) + ", " +
+                       semantic(VSOutputAttributes::TEXCOORD2_V) + ");\n\n";
     }
 
-    out += "bool exec_shader();\n\n";
+    if (inlined_program) {
+        out += inlined_program->functions;
+    } else {
+        if (!emit_source.empty()) {
+            out += "void EmitVtx() {\n" + emit_source + "}\n";
+        }
+        out += "bool exec_shader();\n\n";
+    }
 
     out += "\nvoid main() {\n";
+    out += registers;
     for (std::size_t i = 0; i < used_regs.size(); ++i) {
         if (used_regs[i]) {
             out += fmt::format("vs_in_reg{0} = vec4(vs_in_typed_reg{0});\n", i);
@@ -317,6 +348,10 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
     }
     for (u32 i = 0; i < config.state.num_outputs; ++i) {
         out += fmt::format("    vs_out_attr{} = vec4(0.0, 0.0, 0.0, 1.0);\n", i);
+    }
+    if (inlined_program) {
+        out += '\n' + inlined_program->body + '\n' + emit_source + "}\n";
+        return out;
     }
     out += "\n    exec_shader();\n    EmitVtx();\n}\n\n";
 

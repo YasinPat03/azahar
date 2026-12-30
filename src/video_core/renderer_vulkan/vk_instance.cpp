@@ -658,6 +658,8 @@ bool Instance::CreateDevice() {
         device_chain.unlink<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>();
     }
 
+    has_slow_pipeline_builds = is_qualcomm;
+
     if (has_vertex_input_dynamic_state) {
         FEAT_SET(vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT, vertexInputDynamicState,
                  vertex_input_dynamic_state)

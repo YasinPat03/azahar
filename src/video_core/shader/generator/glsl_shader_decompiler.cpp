@@ -2,7 +2,9 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -24,6 +26,9 @@ using nihstro::SourceRegister;
 using nihstro::SwizzlePattern;
 
 constexpr u32 PROGRAM_END = MAX_PROGRAM_CODE_LENGTH;
+
+/// Programs that are longer than this with every subroutine inlined are not inlined.
+constexpr u32 MAX_INLINED_LENGTH = 4 * MAX_PROGRAM_CODE_LENGTH;
 
 class DecompileFail : public std::runtime_error {
 public:
@@ -55,6 +60,12 @@ struct Subroutine {
     }
 };
 
+/// Returns true if the instruction is a jump, call or if that depends on a bool uniform.
+bool IsBoolUniformInstr(Instruction instr) {
+    const OpCode::Id opcode = instr.opcode.Value();
+    return opcode == OpCode::Id::JMPU || opcode == OpCode::Id::CALLU || opcode == OpCode::Id::IFU;
+}
+
 /// Analyzes shader code and produces a set of subroutines.
 class ControlFlowAnalyzer {
 public:
@@ -71,9 +82,15 @@ public:
         return std::move(subroutines);
     }
 
+    /// Returns a mask of the bool uniforms read by the instructions that can be reached.
+    u16 GetUsedBoolUniforms() const {
+        return used_bool_uniforms;
+    }
+
 private:
     const ProgramCode& program_code;
     std::set<Subroutine> subroutines;
+    u16 used_bool_uniforms{};
     std::map<std::pair<u32, u32>, ExitMethod> exit_method_map;
 
     /// Adds and analyzes a new subroutine if it is not added yet.
@@ -133,6 +150,9 @@ private:
 
         for (u32 offset = begin; offset != end && offset != PROGRAM_END; ++offset) {
             const Instruction instr = {program_code[offset]};
+            if (IsBoolUniformInstr(instr)) {
+                used_bool_uniforms |= static_cast<u16>(1 << instr.flow_control.bool_uniform_id);
+            }
             switch (instr.opcode.Value()) {
             case OpCode::Id::END: {
                 return exit_method = ExitMethod::AlwaysEnd;
@@ -211,6 +231,11 @@ public:
         AddNewLine();
     }
 
+    /// Adds code that is already indented.
+    void AddCode(std::string_view code) {
+        shader_source += code;
+    }
+
     void AddNewLine() {
         DEBUG_ASSERT(scope >= 0);
         shader_source += '\n';
@@ -268,16 +293,34 @@ public:
     GLSLGenerator(const std::set<Subroutine>& subroutines, const ProgramCode& program_code,
                   const SwizzleData& swizzle_data, u32 main_offset,
                   const RegGetter& inputreg_getter, const RegGetter& outputreg_getter,
-                  bool sanitize_mul)
+                  bool sanitize_mul, std::optional<u16> known_bool_uniforms = std::nullopt)
         : subroutines(subroutines), program_code(program_code), swizzle_data(swizzle_data),
           main_offset(main_offset), inputreg_getter(inputreg_getter),
-          outputreg_getter(outputreg_getter), sanitize_mul(sanitize_mul) {
+          outputreg_getter(outputreg_getter), sanitize_mul(sanitize_mul),
+          known_bool_uniforms(known_bool_uniforms) {}
 
+    std::string GenerateProgram() {
         Generate();
+        return shader.MoveResult();
     }
 
-    std::string MoveShaderCode() {
-        return shader.MoveResult();
+    std::optional<InlinedProgram> GenerateInlinedProgram() {
+        const Subroutine& program_main = GetSubroutine(main_offset, PROGRAM_END);
+        if (!CanInlineMain(program_main) || GetInlinedLength(program_main) > MAX_INLINED_LENGTH) {
+            return std::nullopt;
+        }
+
+        InlinedProgram program;
+        GenerateFunctions();
+        program.functions = shader.MoveResult();
+
+        shader = {};
+        shader.scope = 1;
+        GenerateRegisters();
+        shader.AddNewLine();
+        CompileRange(program_main.begin, program_main.end);
+        program.body = shader.MoveResult();
+        return program;
     }
 
 private:
@@ -371,13 +414,28 @@ private:
      * @param subroutine the subroutine to call.
      */
     void CallSubroutine(const Subroutine& subroutine) {
-        if (subroutine.exit_method == ExitMethod::AlwaysEnd) {
+        if (known_bool_uniforms) {
+            InlineSubroutine(subroutine);
+        } else if (subroutine.exit_method == ExitMethod::AlwaysEnd) {
             shader.AddLine("{}();", subroutine.GetName());
             shader.AddLine("return true;");
         } else if (subroutine.exit_method == ExitMethod::Conditional) {
             shader.AddLine("if ({}()) {{ return true; }}", subroutine.GetName());
         } else {
             shader.AddLine("{}();", subroutine.GetName());
+        }
+    }
+
+    /**
+     * Stops inlining a program with an instruction that has no destination, because an if without
+     * a statement is written for RCP and RSQ.
+     */
+    void CheckInlinedDest(const SwizzlePattern& swizzle, std::string_view reg) const {
+        const bool has_dest =
+            !reg.empty() && (swizzle.DestComponentEnabled(0) || swizzle.DestComponentEnabled(1) ||
+                             swizzle.DestComponentEnabled(2) || swizzle.DestComponentEnabled(3));
+        if (known_bool_uniforms && !has_dest) {
+            throw DecompileFail("Instruction without a destination");
         }
     }
 
@@ -554,6 +612,7 @@ private:
             }
 
             case OpCode::Id::RCP: {
+                CheckInlinedDest(swizzle, dest_reg);
                 std::string result = fmt::format("(1.0 / {}.x)", src1);
                 if (!sanitize_mul) {
                     // When accurate multiplication is OFF, NaN are not really handled. This is a
@@ -569,6 +628,7 @@ private:
             }
 
             case OpCode::Id::RSQ: {
+                CheckInlinedDest(swizzle, dest_reg);
                 std::string result = fmt::format("inversesqrt({}.x)", src1);
                 if (!sanitize_mul) {
                     // When accurate multiplication is OFF, NaN are not really handled. This is a
@@ -702,22 +762,17 @@ private:
         default: {
             switch (instr.opcode.Value()) {
             case OpCode::Id::END: {
-                shader.AddLine("return true;");
+                // The end of an inlined program is the end of its code
+                if (!known_bool_uniforms) {
+                    shader.AddLine("return true;");
+                }
                 offset = PROGRAM_END - 1;
                 break;
             }
 
             case OpCode::Id::JMPC:
             case OpCode::Id::JMPU: {
-                std::string condition;
-                if (instr.opcode.Value() == OpCode::Id::JMPC) {
-                    condition = EvaluateCondition(instr.flow_control);
-                } else {
-                    const bool invert_test = instr.flow_control.num_instructions & 1;
-                    condition = GetUniformBool(instr.flow_control.bool_uniform_id, invert_test);
-                }
-
-                shader.AddLine("if ({}) {{", condition);
+                shader.AddLine("if ({}) {{", GetJumpCondition(instr));
                 ++shader.scope;
                 shader.AddLine("{{ jmp_to = {}u; break; }}",
                                instr.flow_control.dest_offset.Value());
@@ -730,10 +785,15 @@ private:
             case OpCode::Id::CALL:
             case OpCode::Id::CALLC:
             case OpCode::Id::CALLU: {
+                const std::optional<bool> known_condition = GetKnownCondition(instr);
+                if (known_condition == false) {
+                    break;
+                }
+
                 std::string condition;
                 if (instr.opcode.Value() == OpCode::Id::CALLC) {
                     condition = EvaluateCondition(instr.flow_control);
-                } else if (instr.opcode.Value() == OpCode::Id::CALLU) {
+                } else if (instr.opcode.Value() == OpCode::Id::CALLU && !known_condition) {
                     condition = GetUniformBool(instr.flow_control.bool_uniform_id);
                 }
 
@@ -776,6 +836,20 @@ private:
                 const u32 else_offset = instr.flow_control.dest_offset;
                 const u32 endif_offset =
                     instr.flow_control.dest_offset + instr.flow_control.num_instructions;
+
+                if (const std::optional<bool> known_condition = GetKnownCondition(instr)) {
+                    const u32 block_begin = *known_condition ? if_offset : else_offset;
+                    const u32 block_end = *known_condition ? else_offset : endif_offset;
+                    if (block_begin != block_end) {
+                        shader.AddLine("{{");
+                        ++shader.scope;
+                        CallSubroutine(GetSubroutine(block_begin, block_end));
+                        --shader.scope;
+                        shader.AddLine("}}");
+                    }
+                    offset = endif_offset - 1;
+                    break;
+                }
 
                 shader.AddLine("if ({}) {{", condition);
                 ++shader.scope;
@@ -870,7 +944,243 @@ private:
         return program_counter;
     }
 
-    void Generate() {
+    /// Generates the condition of a jump instruction.
+    std::string GetJumpCondition(Instruction instr) const {
+        if (instr.opcode.Value() == OpCode::Id::JMPC) {
+            return EvaluateCondition(instr.flow_control);
+        }
+        const bool invert_test = instr.flow_control.num_instructions & 1;
+        return GetUniformBool(instr.flow_control.bool_uniform_id, invert_test);
+    }
+
+    /// Returns the condition of an instruction if it only depends on known bool uniforms.
+    std::optional<bool> GetKnownCondition(Instruction instr) const {
+        if (!known_bool_uniforms || !IsBoolUniformInstr(instr)) {
+            return std::nullopt;
+        }
+        const bool value = (*known_bool_uniforms >> instr.flow_control.bool_uniform_id) & 1;
+        const bool invert_test =
+            instr.opcode.Value() == OpCode::Id::JMPU && (instr.flow_control.num_instructions & 1);
+        return value != invert_test;
+    }
+
+    /**
+     * Checks a condition for every instruction of a subroutine, until it fails or the program ends.
+     * Blocks count as a single instruction. Every instruction visited can be reached as long as the
+     * calls before it return, because jumps are always conditional.
+     */
+    template <typename Func>
+    bool CheckInstructions(const Subroutine& subroutine, Func&& func) const {
+        for (u32 offset = subroutine.begin; offset < subroutine.end;) {
+            const Instruction instr = {program_code[offset]};
+            if (!func(offset, instr)) {
+                return false;
+            }
+
+            u32 next_offset = offset + 1;
+            switch (instr.opcode.Value()) {
+            case OpCode::Id::END:
+                return true;
+            case OpCode::Id::IFC:
+            case OpCode::Id::IFU:
+                next_offset = instr.flow_control.dest_offset + instr.flow_control.num_instructions;
+                break;
+            case OpCode::Id::LOOP:
+                next_offset = instr.flow_control.dest_offset + 1;
+                break;
+            default:
+                break;
+            }
+            if (next_offset <= offset) {
+                return false;
+            }
+            offset = next_offset;
+        }
+        return true;
+    }
+
+    /// Calls a function for every subroutine that an instruction calls.
+    template <typename Func>
+    void ForEachCall(u32 offset, Instruction instr, Func&& func) const {
+        const u32 dest_offset = instr.flow_control.dest_offset;
+        const u32 num_instructions = instr.flow_control.num_instructions;
+
+        switch (instr.opcode.Value()) {
+        case OpCode::Id::CALL:
+        case OpCode::Id::CALLC:
+        case OpCode::Id::CALLU:
+            func(GetSubroutine(dest_offset, dest_offset + num_instructions));
+            break;
+        case OpCode::Id::IFC:
+        case OpCode::Id::IFU:
+            func(GetSubroutine(offset + 1, dest_offset));
+            if (num_instructions != 0) {
+                func(GetSubroutine(dest_offset, dest_offset + num_instructions));
+            }
+            break;
+        case OpCode::Id::LOOP:
+            func(GetSubroutine(offset + 1, dest_offset + 1));
+            break;
+        default:
+            break;
+        }
+    }
+
+    /**
+     * Checks if every jump of a subroutine goes forward to code of the same subroutine that is not
+     * inside of an IF or LOOP block. Such jumps can be written as nested ifs.
+     */
+    bool HasOnlyForwardJumps(const Subroutine& subroutine) const {
+        std::set<u32> offsets{subroutine.end};
+        const bool only_forward =
+            CheckInstructions(subroutine, [&offsets](u32 offset, Instruction instr) {
+                offsets.insert(offset);
+                return !IsJump(instr) || instr.flow_control.dest_offset > offset;
+            });
+        return only_forward && std::includes(offsets.begin(), offsets.end(),
+                                             subroutine.labels.begin(), subroutine.labels.end());
+    }
+
+    /// Checks if a subroutine and everything it calls can be inlined.
+    bool CanInline(const Subroutine& subroutine) const {
+        if (subroutine.exit_method != ExitMethod::AlwaysReturn ||
+            (!subroutine.labels.empty() && !HasOnlyForwardJumps(subroutine))) {
+            return false;
+        }
+        return CanInlineCalls(subroutine);
+    }
+
+    /// Checks if the program is a list of instructions and calls that finishes with an END.
+    bool CanInlineMain(const Subroutine& program_main) const {
+        return program_main.labels.empty() && CanInlineCalls(program_main);
+    }
+
+    bool CanInlineCalls(const Subroutine& subroutine) const {
+        return CheckInstructions(subroutine, [this](u32 offset, Instruction instr) {
+            bool can_inline = true;
+            ForEachCall(offset, instr, [&](const Subroutine& call) {
+                can_inline = can_inline && CanInline(call);
+            });
+            return can_inline;
+        });
+    }
+
+    /// Returns the number of instructions of a subroutine with everything it calls inlined.
+    u32 GetInlinedLength(const Subroutine& subroutine) {
+        const auto [iter, inserted] =
+            inlined_lengths.try_emplace(std::make_pair(subroutine.begin, subroutine.end), 0);
+        if (!inserted) {
+            return iter->second;
+        }
+
+        u32 length = 0;
+        CheckInstructions(subroutine, [&](u32 offset, Instruction instr) {
+            ++length;
+            ForEachCall(offset, instr, [&](const Subroutine& call) {
+                length = std::min(length + GetInlinedLength(call), MAX_INLINED_LENGTH + 1);
+            });
+            return true;
+        });
+        return iter->second = length;
+    }
+
+    static bool IsJump(Instruction instr) {
+        const OpCode::Id opcode = instr.opcode.Value();
+        return opcode == OpCode::Id::JMPC || opcode == OpCode::Id::JMPU;
+    }
+
+    /// Writes the code of a subroutine in place of a call.
+    void InlineSubroutine(const Subroutine& subroutine) {
+        if (subroutine.labels.empty()) {
+            CompileRange(subroutine.begin, subroutine.end);
+            return;
+        }
+
+        // The flags are only known once the code is compiled, but they go before it
+        ShaderWriter outer = std::move(shader);
+        shader = {};
+        shader.scope = outer.scope;
+        std::set<u32> flags;
+        CompileForwardJumps(subroutine.begin, subroutine.end, flags);
+        const std::string code = shader.MoveResult();
+
+        shader = std::move(outer);
+        for (const u32 label : flags) {
+            shader.AddLine("bool skip_to_{} = false;", label);
+        }
+        shader.AddCode(code);
+    }
+
+    /**
+     * Compiles a range of instructions, writing its jumps as ifs around the code they skip.
+     * @param flags receives the jump targets that need a flag, because the jump leaves a block that
+     * ends before its target.
+     * @return the jump targets after the end of the range. The code between the end of the range
+     * and such a target must only run if the flag of the target is not set.
+     */
+    std::set<u32> CompileForwardJumps(u32 begin, u32 end, std::set<u32>& flags) {
+        std::set<u32> pending;
+        for (u32 offset = begin; offset < end;) {
+            // Compiles the code until a jump target as a block that was opened by the caller
+            const auto compile_block = [&](u32 block_begin, u32 target) {
+                ++shader.scope;
+                const u32 block_end = std::min(target, end);
+                pending.merge(CompileForwardJumps(block_begin, block_end, flags));
+                --shader.scope;
+                shader.AddLine("}}");
+
+                offset = block_end;
+                std::erase_if(pending, [offset](u32 label) { return label <= offset; });
+            };
+
+            if (!pending.empty()) {
+                std::string condition;
+                for (const u32 label : pending) {
+                    condition +=
+                        fmt::format("{}skip_to_{}", condition.empty() ? "" : " || ", label);
+                }
+                shader.AddLine("if (!({})) {{", condition);
+                compile_block(offset, *pending.begin());
+                continue;
+            }
+
+            const Instruction instr = {program_code[offset]};
+            if (!IsJump(instr)) {
+                offset = CompileInstr(offset);
+                continue;
+            }
+
+            shader.AddLine("// {}: {}", offset, instr.opcode.Value().GetInfo().name);
+            const std::optional<bool> known_condition = GetKnownCondition(instr);
+            const u32 target = instr.flow_control.dest_offset;
+            if (known_condition == false) {
+                ++offset;
+            } else if (known_condition == true) {
+                if (target > end) {
+                    shader.AddLine("skip_to_{} = true;", target);
+                    flags.insert(target);
+                    pending.insert(target);
+                }
+                offset = std::min(target, end);
+            } else if (target <= end) {
+                shader.AddLine("if (!({})) {{", GetJumpCondition(instr));
+                compile_block(offset + 1, target);
+            } else {
+                shader.AddLine("if ({}) {{", GetJumpCondition(instr));
+                ++shader.scope;
+                shader.AddLine("skip_to_{} = true;", target);
+                --shader.scope;
+                shader.AddLine("}} else {{");
+                flags.insert(target);
+                pending.insert(target);
+                compile_block(offset + 1, target);
+            }
+        }
+        return pending;
+    }
+
+    /// Adds the functions used by the instructions.
+    void GenerateFunctions() {
         if (sanitize_mul) {
             shader.AddLine("vec4 sanitize_mul(vec4 lhs, vec4 rhs) {{");
             ++shader.scope;
@@ -892,14 +1202,21 @@ private:
                        sanitize_mul ? "uintBitsToFloat(0x7FC00000u)" : "1.0");
         --shader.scope;
         shader.AddLine("}}\n");
+    }
 
-        // Add declarations for registers
+    /// Adds declarations for the registers.
+    void GenerateRegisters() {
         shader.AddLine("bvec2 conditional_code = bvec2(false);");
         shader.AddLine("ivec3 address_registers = ivec3(0);");
         shader.AddLine("int loop_depth = 0;");
         for (int i = 0; i < 16; ++i) {
             shader.AddLine("vec4 reg_tmp{} = vec4(0.0, 0.0, 0.0, 1.0);", i);
         }
+    }
+
+    void Generate() {
+        GenerateFunctions();
+        GenerateRegisters();
         shader.AddNewLine();
 
         // Add declarations for all subroutines
@@ -976,7 +1293,9 @@ private:
     const RegGetter& inputreg_getter;
     const RegGetter& outputreg_getter;
     const bool sanitize_mul;
+    const std::optional<u16> known_bool_uniforms;
 
+    std::map<std::pair<u32, u32>, u32> inlined_lengths;
     ShaderWriter shader;
 };
 
@@ -988,10 +1307,35 @@ std::string DecompileProgram(const ProgramCode& program_code, const SwizzleData&
         auto subroutines = ControlFlowAnalyzer(program_code, main_offset).MoveSubroutines();
         GLSLGenerator generator(subroutines, program_code, swizzle_data, main_offset,
                                 inputreg_getter, outputreg_getter, sanitize_mul);
-        return generator.MoveShaderCode();
+        return generator.GenerateProgram();
     } catch (const DecompileFail& exception) {
         LOG_INFO(HW_GPU, "Shader decompilation failed: {}", exception.what());
         return "";
+    }
+}
+
+u16 GetUsedBoolUniforms(const ProgramCode& program_code, u32 main_offset) {
+    try {
+        return ControlFlowAnalyzer(program_code, main_offset).GetUsedBoolUniforms();
+    } catch (const DecompileFail&) {
+        return 0;
+    }
+}
+
+std::optional<InlinedProgram> DecompileInlinedProgram(const ProgramCode& program_code,
+                                                      const SwizzleData& swizzle_data,
+                                                      u32 main_offset, u16 bool_uniforms,
+                                                      const RegGetter& inputreg_getter,
+                                                      const RegGetter& outputreg_getter,
+                                                      bool sanitize_mul) {
+
+    try {
+        auto subroutines = ControlFlowAnalyzer(program_code, main_offset).MoveSubroutines();
+        GLSLGenerator generator(subroutines, program_code, swizzle_data, main_offset,
+                                inputreg_getter, outputreg_getter, sanitize_mul, bool_uniforms);
+        return generator.GenerateInlinedProgram();
+    } catch (const DecompileFail&) {
+        return std::nullopt;
     }
 }
 
