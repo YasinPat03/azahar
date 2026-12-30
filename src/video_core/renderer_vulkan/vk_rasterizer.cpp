@@ -152,6 +152,7 @@ void RasterizerVulkan::TickFrame() {
     scheduler.WaitWorker();
 #endif
     res_cache.TickFrame();
+    runtime.TickFrame();
 }
 
 void RasterizerVulkan::LoadDefaultDiskResources(

@@ -11,6 +11,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <tuple>
 #include <boost/container/small_vector.hpp>
 #include <boost/container/static_vector.hpp>
 #include <vulkan/vulkan.hpp>
@@ -184,6 +185,64 @@ constexpr u64 DOWNLOAD_BUFFER_SIZE = 16_MiB;
 
 } // Anonymous namespace
 
+ImagePool::ImagePool(const Instance& instance_) : instance{instance_} {}
+
+ImagePool::~ImagePool() {
+    Clear();
+}
+
+void ImagePool::Put(const ImageInfo& info, vk::Image image, VmaAllocation allocation) {
+    static constexpr u64 MaxSize = 64_MiB;
+
+    VmaAllocationInfo allocation_info;
+    vmaGetAllocationInfo(instance.GetAllocator(), allocation, &allocation_info);
+    entries.push_back({
+        .info = info,
+        .image = image,
+        .allocation = allocation,
+        .size = allocation_info.size,
+        .frame = current_frame,
+    });
+    total_size += allocation_info.size;
+    while (total_size > MaxSize) {
+        DestroyOldest();
+    }
+}
+
+std::pair<vk::Image, VmaAllocation> ImagePool::Take(const ImageInfo& info) {
+    const auto it = std::ranges::find(entries, info, &Entry::info);
+    if (it == entries.end()) {
+        return {};
+    }
+    const std::pair result{it->image, it->allocation};
+    total_size -= it->size;
+    entries.erase(it);
+    return result;
+}
+
+void ImagePool::TickFrame() {
+    // Long enough for games that only render on every fourth VBlank or so
+    static constexpr u64 MaxAge = 10;
+
+    current_frame++;
+    while (!entries.empty() && entries.front().frame + MaxAge < current_frame) {
+        DestroyOldest();
+    }
+}
+
+void ImagePool::Clear() {
+    while (!entries.empty()) {
+        DestroyOldest();
+    }
+}
+
+void ImagePool::DestroyOldest() {
+    const Entry& entry = entries.front();
+    vmaDestroyImage(instance.GetAllocator(), entry.image, entry.allocation);
+    total_size -= entry.size;
+    entries.pop_front();
+}
+
 void Handle::Create(u32 width, u32 height, u32 levels, TextureType type, vk::Format format,
                     vk::SampleCountFlagBits samples, vk::ImageUsageFlags usage,
                     vk::ImageCreateFlags flags, vk::ImageAspectFlags aspect, bool need_format_list,
@@ -206,6 +265,18 @@ void Handle::Create(u32 width, u32 height, u32 levels, TextureType type, vk::For
         vk::Format::eR8G8B8A8Unorm,
         vk::Format::eR32Uint,
     };
+    info = ImageInfo{
+        .format = format,
+        .width = width,
+        .height = height,
+        .levels = levels,
+        .layers = layers,
+        .samples = samples,
+        .usage = usage,
+        .flags = flags,
+        .has_format_list = need_format_list,
+    };
+
     const vk::ImageFormatListCreateInfo image_format_list = {
         .viewFormatCount = static_cast<u32>(format_list.size()),
         .pViewFormats = format_list.data(),
@@ -232,17 +303,29 @@ void Handle::Create(u32 width, u32 height, u32 levels, TextureType type, vk::For
         .pUserData = nullptr,
     };
 
-    VkImage unsafe_image{};
-    VkImageCreateInfo unsafe_image_info = static_cast<VkImageCreateInfo>(image_info);
-
-    VkResult result = vmaCreateImage(instance.GetAllocator(), &unsafe_image_info, &alloc_info,
-                                     &unsafe_image, &allocation, nullptr);
-    if (result != VK_SUCCESS) [[unlikely]] {
-        LOG_CRITICAL(Render_Vulkan, "Failed allocating image with error {}", result);
-        UNREACHABLE();
+    if (pool) {
+        std::tie(image, allocation) = pool->Take(info);
     }
+    if (!image) {
+        VkImage unsafe_image{};
+        VkImageCreateInfo unsafe_image_info = static_cast<VkImageCreateInfo>(image_info);
 
-    image = vk::Image{unsafe_image};
+        const auto create_image = [&] {
+            return vmaCreateImage(instance.GetAllocator(), &unsafe_image_info, &alloc_info,
+                                  &unsafe_image, &allocation, nullptr);
+        };
+        VkResult result = create_image();
+        if (result != VK_SUCCESS && pool) [[unlikely]] {
+            pool->Clear();
+            result = create_image();
+        }
+        if (result != VK_SUCCESS) [[unlikely]] {
+            LOG_CRITICAL(Render_Vulkan, "Failed allocating image with error {}", result);
+            UNREACHABLE();
+        }
+
+        image = vk::Image{unsafe_image};
+    }
 
     const vk::ImageViewCreateInfo view_info = {
         .image = image,
@@ -296,7 +379,11 @@ void Handle::Destroy() {
     }
 
     if (allocation) {
-        vmaDestroyImage(instance.GetAllocator(), image, allocation);
+        if (pool) {
+            pool->Put(info, image, allocation);
+        } else {
+            vmaDestroyImage(instance.GetAllocator(), image, allocation);
+        }
     }
 
     image = VK_NULL_HANDLE;
@@ -307,7 +394,7 @@ TextureRuntime::TextureRuntime(const Instance& instance, Scheduler& scheduler,
                                RenderManager& renderpass_cache, DescriptorUpdateQueue& update_queue,
                                u32 num_swapchain_images_)
     : instance{instance}, scheduler{scheduler}, renderpass_cache{renderpass_cache},
-      blit_helper{instance, scheduler, renderpass_cache, update_queue},
+      image_pool{instance}, blit_helper{instance, scheduler, renderpass_cache, update_queue},
       upload_buffer{instance, scheduler, vk::BufferUsageFlagBits::eTransferSrc, UPLOAD_BUFFER_SIZE,
                     BufferType::Upload},
       download_buffer{instance, scheduler,
@@ -341,6 +428,10 @@ u64 TextureRuntime::GetResourceFreeTick() {
 
 void TextureRuntime::Finish() {
     scheduler.Flush();
+}
+
+void TextureRuntime::TickFrame() {
+    image_pool.TickFrame();
 }
 
 bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
@@ -783,8 +874,9 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
                  const VideoCore::SurfaceFlagBits& initial_flag_bits)
     : SurfaceBase{params, initial_flag_bits}, runtime{runtime_}, instance{runtime_.GetInstance()},
       scheduler{runtime_.GetScheduler()}, traits{instance.GetTraits(pixel_format)},
-      handles{Handle(instance), Handle(instance), Handle(instance), Handle(instance),
-              Handle(instance)} {
+      handles{Handle(instance, &runtime.image_pool), Handle(instance, &runtime.image_pool),
+              Handle(instance, &runtime.image_pool), Handle(instance, &runtime.image_pool),
+              Handle(instance, &runtime.image_pool)} {
     if (pixel_format == VideoCore::PixelFormat::Invalid || !traits.transfer_support) {
         return;
     }
@@ -869,8 +961,9 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceBase& surface
                  const VideoCore::Material* mat)
     : SurfaceBase{surface}, runtime{runtime_}, instance{runtime_.GetInstance()},
       scheduler{runtime_.GetScheduler()}, traits{instance.GetTraits(mat->format)},
-      handles{Handle(instance), Handle(instance), Handle(instance), Handle(instance),
-              Handle(instance)} {
+      handles{Handle(instance, &runtime.image_pool), Handle(instance, &runtime.image_pool),
+              Handle(instance, &runtime.image_pool), Handle(instance, &runtime.image_pool),
+              Handle(instance, &runtime.image_pool)} {
     if (!traits.transfer_support) {
         return;
     }

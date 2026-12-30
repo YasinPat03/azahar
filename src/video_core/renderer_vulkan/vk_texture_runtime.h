@@ -4,7 +4,9 @@
 
 #pragma once
 
+#include <deque>
 #include <span>
+#include <utility>
 #include <vector>
 #include "video_core/rasterizer_cache/framebuffer_base.h"
 #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
@@ -45,8 +47,66 @@ enum ViewType {
     Max,
 };
 
+/// Everything that an image is created from
+struct ImageInfo {
+    vk::Format format;
+    u32 width;
+    u32 height;
+    u32 levels;
+    u32 layers;
+    vk::SampleCountFlagBits samples;
+    vk::ImageUsageFlags usage;
+    vk::ImageCreateFlags flags;
+    bool has_format_list;
+
+    bool operator==(const ImageInfo&) const = default;
+};
+
+/**
+ * Keeps images for a few frames after they are destroyed, to use them again for identical ones.
+ * Games can replace large surfaces every frame. Freeing their memory each time may release a whole
+ * block of the allocator that has to be allocated again right away, which takes many milliseconds.
+ */
+class ImagePool {
+public:
+    explicit ImagePool(const Instance& instance);
+    ~ImagePool();
+
+    ImagePool(const ImagePool&) = delete;
+    ImagePool& operator=(const ImagePool&) = delete;
+
+    /// Hands over an image that the GPU is done with
+    void Put(const ImageInfo& info, vk::Image image, VmaAllocation allocation);
+
+    /// Returns an image with undefined contents, or null handles if there is no identical one
+    std::pair<vk::Image, VmaAllocation> Take(const ImageInfo& info);
+
+    /// Destroys the images that have not been used for a while
+    void TickFrame();
+
+    /// Destroys all images
+    void Clear();
+
+private:
+    struct Entry {
+        ImageInfo info;
+        vk::Image image;
+        VmaAllocation allocation;
+        u64 size;
+        u64 frame;
+    };
+
+    void DestroyOldest();
+
+    const Instance& instance;
+    std::deque<Entry> entries; ///< Oldest first
+    u64 total_size{};
+    u64 current_frame{};
+};
+
 struct Handle {
-    explicit Handle(const Instance& _instance) : instance(_instance) {}
+    explicit Handle(const Instance& _instance, ImagePool* _pool = nullptr)
+        : instance(_instance), pool(_pool) {}
 
     ~Handle() {
         Destroy();
@@ -55,7 +115,8 @@ struct Handle {
     Handle(const Handle& other) = delete;
 
     Handle(Handle&& other) noexcept
-        : instance(other.instance), allocation(std::exchange(other.allocation, VK_NULL_HANDLE)),
+        : instance(other.instance), pool(other.pool), info(other.info),
+          allocation(std::exchange(other.allocation, VK_NULL_HANDLE)),
           image(std::exchange(other.image, VK_NULL_HANDLE)),
           image_views(std::exchange(other.image_views, {})),
           framebuffer(std::exchange(other.framebuffer, VK_NULL_HANDLE)),
@@ -69,6 +130,7 @@ struct Handle {
         if (this == &other)
             return *this;
 
+        info = other.info;
         allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
         image = std::exchange(other.image, VK_NULL_HANDLE);
         image_views = std::exchange(other.image_views, {});
@@ -94,7 +156,9 @@ struct Handle {
     }
 
     const Instance& instance;
+    ImagePool* pool; ///< Where the image goes when it is destroyed, if set
 
+    ImageInfo info{};
     VmaAllocation allocation{VK_NULL_HANDLE};
     vk::Image image{VK_NULL_HANDLE};
     std::array<vk::ImageView, ViewType::Max> image_views{};
@@ -151,6 +215,9 @@ public:
     /// Submits and waits for current GPU work.
     void Finish();
 
+    /// Frees memory that has not been used for a while. Called once per frame.
+    void TickFrame();
+
     /// Maps an internal staging buffer of the provided size for pixel uploads/downloads
     VideoCore::StagingData FindStaging(u32 size, bool upload);
 
@@ -185,6 +252,7 @@ private:
     const Instance& instance;
     Scheduler& scheduler;
     RenderManager& renderpass_cache;
+    ImagePool image_pool;
     BlitHelper blit_helper;
     StreamBuffer upload_buffer;
     StreamBuffer download_buffer;
