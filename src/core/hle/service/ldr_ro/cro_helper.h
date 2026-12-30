@@ -6,6 +6,7 @@
 
 #include <array>
 #include <tuple>
+#include <vector>
 #include "common/common_types.h"
 #include "common/swap.h"
 #include "core/hle/result.h"
@@ -27,12 +28,33 @@ namespace Service::LDR {
 static constexpr u32 CRO_HEADER_SIZE = 0x138;
 static constexpr u32 CRO_HASH_SIZE = 0x80;
 
+/// Collects the code that a request changes, and clears it from the CPU caches once at the end.
+/// Loading a module applies tens of thousands of relocations.
+class CacheInvalidationBatch final : NonCopyable {
+public:
+    explicit CacheInvalidationBatch(Core::System& system) : system(system) {}
+    ~CacheInvalidationBatch();
+
+    void Add(VAddr address, u32 size);
+
+private:
+    struct Range {
+        VAddr begin;
+        VAddr end;
+    };
+
+    Core::System& system;
+    std::vector<Range> ranges;
+};
+
 /// Represents a loaded module (CRO) with interfaces manipulating it.
 class CROHelper final {
 public:
     // TODO (wwylele): pass in the process handle for memory access
-    explicit CROHelper(VAddr cro_address, Kernel::Process& process, Core::System& system)
-        : module_address(cro_address), process(process), system(system) {}
+    explicit CROHelper(VAddr cro_address, Kernel::Process& process, Core::System& system,
+                       CacheInvalidationBatch& invalidations)
+        : module_address(cro_address), process(process), system(system),
+          invalidations(invalidations) {}
 
     std::string ModuleName() const {
         return system.Memory().ReadCString(GetField(ModuleNameOffset), GetField(ModuleNameSize));
@@ -142,6 +164,7 @@ private:
     const VAddr module_address; ///< the virtual address of this module
     Kernel::Process& process;   ///< the owner process of this module
     Core::System& system;
+    CacheInvalidationBatch& invalidations;
 
     /**
      * Each item in this enum represents a u32 field in the header begin from address+0x80,
@@ -471,10 +494,11 @@ private:
      */
     template <typename FunctionObject>
     static Result ForEachAutoLinkCRO(Kernel::Process& process, Core::System& system,
-                                     VAddr crs_address, FunctionObject func) {
+                                     CacheInvalidationBatch& invalidations, VAddr crs_address,
+                                     FunctionObject func) {
         VAddr current = crs_address;
         while (current != 0) {
-            CROHelper cro(current, process, system);
+            CROHelper cro(current, process, system, invalidations);
             CASCADE_RESULT(bool next, func(cro));
             if (!next)
                 break;

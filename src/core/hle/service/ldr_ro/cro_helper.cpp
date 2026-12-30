@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <algorithm>
 #include "common/alignment.h"
 #include "common/logging/log.h"
 #include "common/scope_exit.h"
@@ -48,6 +49,31 @@ const std::array<CROHelper::HeaderField, 4> CROHelper::FIX_BARRIERS{{
     Fix3Barrier,
 }};
 
+CacheInvalidationBatch::~CacheInvalidationBatch() {
+    std::sort(ranges.begin(), ranges.end(),
+              [](const Range& a, const Range& b) { return a.begin < b.begin; });
+
+    for (std::size_t i = 0; i < ranges.size();) {
+        const VAddr begin = ranges[i].begin;
+        VAddr end = ranges[i].end;
+        for (i++; i < ranges.size() && ranges[i].begin <= end; i++) {
+            end = std::max(end, ranges[i].end);
+        }
+        system.InvalidateCacheRange(begin, end - begin);
+    }
+}
+
+void CacheInvalidationBatch::Add(VAddr address, u32 size) {
+    if (size == 0) {
+        return;
+    }
+    if (!ranges.empty() && ranges.back().end == address) {
+        ranges.back().end += size;
+        return;
+    }
+    ranges.push_back({address, address + size});
+}
+
 VAddr CROHelper::SegmentTagToAddress(SegmentTag segment_tag) const {
     u32 segment_num = GetField(SegmentNum);
 
@@ -72,11 +98,11 @@ Result CROHelper::ApplyRelocation(VAddr target_address, RelocationType relocatio
     case RelocationType::AbsoluteAddress:
     case RelocationType::AbsoluteAddress2:
         system.Memory().Write32(target_address, symbol_address + addend);
-        system.InvalidateCacheRange(target_address, sizeof(u32));
+        invalidations.Add(target_address, sizeof(u32));
         break;
     case RelocationType::RelativeAddress:
         system.Memory().Write32(target_address, symbol_address + addend - target_future_address);
-        system.InvalidateCacheRange(target_address, sizeof(u32));
+        invalidations.Add(target_address, sizeof(u32));
         break;
     case RelocationType::ThumbBranch:
     case RelocationType::ArmBranch:
@@ -99,7 +125,7 @@ Result CROHelper::ClearRelocation(VAddr target_address, RelocationType relocatio
     case RelocationType::AbsoluteAddress2:
     case RelocationType::RelativeAddress:
         system.Memory().Write32(target_address, 0);
-        system.InvalidateCacheRange(target_address, sizeof(u32));
+        invalidations.Add(target_address, sizeof(u32));
         break;
     case RelocationType::ThumbBranch:
     case RelocationType::ArmBranch:
@@ -549,7 +575,7 @@ Result CROHelper::ApplyStaticAnonymousSymbolToCRS(VAddr crs_address) {
         static_relocation_table_offset +
         GetField(StaticRelocationNum) * sizeof(StaticRelocationEntry);
 
-    CROHelper crs(crs_address, process, system);
+    CROHelper crs(crs_address, process, system, invalidations);
     u32 offset_export_num = GetField(StaticAnonymousSymbolNum);
     LOG_INFO(Service_LDR, "CRO \"{}\" exports {} static anonymous symbols", ModuleName(),
              offset_export_num);
@@ -760,7 +786,8 @@ Result CROHelper::ApplyImportNamedSymbol(VAddr crs_address) {
 
         if (!relocation_entry.is_batch_resolved) {
             Result result = ForEachAutoLinkCRO(
-                process, system, crs_address, [&](CROHelper source) -> ResultVal<bool> {
+                process, system, invalidations, crs_address,
+                [&](CROHelper source) -> ResultVal<bool> {
                     std::string symbol_name =
                         system.Memory().ReadCString(entry.name_offset, import_strings_size);
                     u32 symbol_address = source.FindExportNamedSymbol(symbol_name);
@@ -863,7 +890,7 @@ Result CROHelper::ApplyModuleImport(VAddr crs_address) {
             system.Memory().ReadCString(entry.name_offset, import_strings_size);
 
         Result result = ForEachAutoLinkCRO(
-            process, system, crs_address, [&](CROHelper source) -> ResultVal<bool> {
+            process, system, invalidations, crs_address, [&](CROHelper source) -> ResultVal<bool> {
                 if (want_cro_name == source.ModuleName()) {
                     LOG_INFO(Service_LDR, "CRO \"{}\" imports {} indexed symbols from \"{}\"",
                              ModuleName(), entry.import_indexed_symbol_num, source.ModuleName());
@@ -1074,7 +1101,8 @@ Result CROHelper::ApplyExitRelocations(VAddr crs_address) {
         if (system.Memory().ReadCString(entry.name_offset, import_strings_size) ==
             "__aeabi_atexit") {
             Result result = ForEachAutoLinkCRO(
-                process, system, crs_address, [&](CROHelper source) -> ResultVal<bool> {
+                process, system, invalidations, crs_address,
+                [&](CROHelper source) -> ResultVal<bool> {
                     u32 symbol_address = source.FindExportNamedSymbol("nnroAeabiAtexit_");
 
                     if (symbol_address != 0) {
@@ -1305,7 +1333,7 @@ Result CROHelper::Link(VAddr crs_address, bool link_on_load_bug_fix) {
     }
 
     // Exports symbols to other modules
-    result = ForEachAutoLinkCRO(process, system, crs_address,
+    result = ForEachAutoLinkCRO(process, system, invalidations, crs_address,
                                 [this](CROHelper target) -> ResultVal<bool> {
                                     Result result = ApplyExportNamedSymbol(target);
                                     if (result.IsError())
@@ -1350,7 +1378,7 @@ Result CROHelper::Unlink(VAddr crs_address) {
 
     // Resets all symbols in other modules imported from this module
     // Note: the RO service seems only searching in auto-link modules
-    result = ForEachAutoLinkCRO(process, system, crs_address,
+    result = ForEachAutoLinkCRO(process, system, invalidations, crs_address,
                                 [this](CROHelper target) -> ResultVal<bool> {
                                     Result result = ResetExportNamedSymbol(target);
                                     if (result.IsError())
@@ -1391,13 +1419,14 @@ void CROHelper::InitCRS() {
 }
 
 void CROHelper::Register(VAddr crs_address, bool auto_link) {
-    CROHelper crs(crs_address, process, system);
-    CROHelper head(auto_link ? crs.NextModule() : crs.PreviousModule(), process, system);
+    CROHelper crs(crs_address, process, system, invalidations);
+    CROHelper head(auto_link ? crs.NextModule() : crs.PreviousModule(), process, system,
+                   invalidations);
 
     if (head.module_address) {
         // there are already CROs registered
         // register as the new tail
-        CROHelper tail(head.PreviousModule(), process, system);
+        CROHelper tail(head.PreviousModule(), process, system, invalidations);
 
         // link with the old tail
         ASSERT(tail.NextModule() == 0);
@@ -1423,11 +1452,11 @@ void CROHelper::Register(VAddr crs_address, bool auto_link) {
 }
 
 void CROHelper::Unregister(VAddr crs_address) {
-    CROHelper crs(crs_address, process, system);
-    CROHelper next_head(crs.NextModule(), process, system);
-    CROHelper previous_head(crs.PreviousModule(), process, system);
-    CROHelper next(NextModule(), process, system);
-    CROHelper previous(PreviousModule(), process, system);
+    CROHelper crs(crs_address, process, system, invalidations);
+    CROHelper next_head(crs.NextModule(), process, system, invalidations);
+    CROHelper previous_head(crs.PreviousModule(), process, system, invalidations);
+    CROHelper next(NextModule(), process, system, invalidations);
+    CROHelper previous(PreviousModule(), process, system, invalidations);
 
     if (module_address == next_head.module_address ||
         module_address == previous_head.module_address) {
