@@ -119,4 +119,12 @@ public:
     std::array<u32, MAX_PICA_LEVELS> mipmap_offsets{};
 };
 
+/// A copy of the bytes that two surfaces of different layouts share in guest memory
+struct GuestCopy {
+    SurfaceParams src_params; ///< The part of the source that holds the bytes
+    SurfaceParams dst_params; ///< The part of the destination that is being validated
+    PAddr start;              ///< First byte to copy
+    PAddr end;                ///< End of the bytes to copy
+};
+
 } // namespace VideoCore

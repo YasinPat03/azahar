@@ -344,6 +344,11 @@ private:
     bool ValidateByReinterpretation(Surface& surface, SurfaceParams params,
                                     const SurfaceInterval& interval);
 
+    /// Attempts to validate the surface on the GPU, from another surface that owns part of the
+    /// memory but has a different layout. Has the result of a flush followed by an upload, without
+    /// waiting for the GPU.
+    bool ValidateByGuestCopy(SurfaceId surface_id, const SurfaceParams& params);
+
     /// Create a new surface
     SurfaceId CreateSurface(const SurfaceParams& params, const SurfaceFlagBits& initial_flags = {});
 

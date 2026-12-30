@@ -1,0 +1,74 @@
+// Copyright 2026 Azahar Emulator Project
+// Licensed under GPLv3 or any later version
+// Refer to the LICENSE.txt file included.
+
+#version 450 core
+
+// Reads tiled RGBA8 pixels the way the 3DS would see them in memory, and writes the pixels another
+// surface at an overlapping address gets from the same bytes. Matches MortonCopy.
+
+#define DST_RGBA8 0
+#define DST_X8D24 1
+#define DST_D32F 2
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0, std430) buffer Texels {
+    uint texels[];
+};
+
+layout(push_constant, std430) uniform CopyInfo {
+    uvec2 src_size;
+    uvec2 dst_size;
+    int src_offset; // Address of the destination relative to the source, in bytes
+    uint dst_base;  // Index of the first texel to write
+    uint dst_format;
+};
+
+uint GuestWord(uint index) {
+    // Pixels are in Z order inside of 8x8 tiles, and the image is stored from the bottom up
+    uint tile = index / 64;
+    uint tiles_per_row = src_size.x / 8;
+    uint x = (tile % tiles_per_row) * 8 +
+             ((index & 1) | ((index >> 1) & 2) | ((index >> 2) & 4));
+    uint y = (tile / tiles_per_row) * 8 +
+             (((index >> 1) & 1) | ((index >> 2) & 2) | ((index >> 3) & 4));
+    uint texel = texels[(src_size.y - 1 - y) * src_size.x + x];
+    // RGBA8 is stored as ABGR in memory
+    return (texel << 24) | ((texel & 0xFF00) << 8) | ((texel >> 8) & 0xFF00) | (texel >> 24);
+}
+
+void main() {
+    uvec2 coord = gl_GlobalInvocationID.xy;
+    uint row = dst_size.y - 1 - coord.y;
+    uint tile = (row / 8) * (dst_size.x / 8) + coord.x / 8;
+    uvec2 t = uvec2(coord.x, row) & 7;
+    uint index = tile * 64 + ((t.x & 1) | ((t.y & 1) << 1) | ((t.x & 2) << 1) | ((t.y & 2) << 2) |
+                              ((t.x & 4) << 2) | ((t.y & 4) << 3));
+
+    uint bytes_per_pixel = dst_format == DST_RGBA8 ? 4 : 3;
+    int address = int(index * bytes_per_pixel) + src_offset;
+    if (address < 0 || uint(address) + bytes_per_pixel > src_size.x * src_size.y * 4) {
+        return;
+    }
+
+    uint first = uint(address) / 4;
+    uint last = (uint(address) + bytes_per_pixel - 1) / 4;
+    uint shift = (uint(address) & 3) * 8;
+    uint value = GuestWord(first) >> shift;
+    if (last != first) {
+        value |= GuestWord(last) << (32 - shift);
+    }
+
+    if (dst_format == DST_RGBA8) {
+        value = (value << 24) | ((value & 0xFF00) << 8) | ((value >> 8) & 0xFF00) | (value >> 24);
+    } else {
+        value &= 0xFFFFFF;
+        if (dst_format == DST_D32F && value != 0) {
+            // Equal to value / 16777215.f for all values, without depending on how the GPU rounds
+            // divisions
+            value = floatBitsToUint(float(value)) - (24 << 23) + 1;
+        }
+    }
+    texels[dst_base + coord.y * dst_size.x + coord.x] = value;
+}

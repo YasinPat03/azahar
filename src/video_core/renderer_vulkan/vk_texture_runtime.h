@@ -224,6 +224,13 @@ public:
     /// Attempts to reinterpret a rectangle of source to another rectangle of dest
     bool Reinterpret(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
 
+    /// Returns true if CopyGuestMemory supports the surfaces and the size of the copy
+    bool CanCopyGuestMemory(const Surface& source, const Surface& dest,
+                            const VideoCore::GuestCopy& copy) const;
+
+    /// Copies the bytes shared by two surfaces of different layouts
+    void CopyGuestMemory(Surface& source, Surface& dest, const VideoCore::GuestCopy& copy);
+
     /// Fills the rectangle of the texture with the clear value provided
     bool ClearTexture(Surface& surface, const VideoCore::TextureClear& clear);
 
@@ -366,6 +373,9 @@ public:
 private:
     /// Performs blit between the scaled/unscaled images
     void BlitScale(const VideoCore::TextureBlit& blit, bool up_scale);
+
+    /// Updates the scaled and multisampled images from a rectangle of the base image
+    void ScaleBase(u32 level, Common::Rectangle<u32> rect);
 
     /// Records a copy of a rectangle of one of the images to the download buffer
     void RecordDownload(Type image_type, const VideoCore::BufferTextureCopy& download);

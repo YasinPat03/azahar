@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 
 #include "common/handheld_trace.h"
@@ -24,6 +25,7 @@
 #include "video_core/host_shaders/full_screen_triangle_vert.h"
 #include "video_core/host_shaders/vulkan_blit_depth_stencil_frag.h"
 #include "video_core/host_shaders/vulkan_depth_to_buffer_comp.h"
+#include "video_core/host_shaders/vulkan_guest_copy_comp.h"
 
 // Texture filtering shader includes
 #include "video_core/host_shaders/texture_filtering/bicubic_frag.h"
@@ -37,6 +39,7 @@
 #include "vk_blit_helper.h"
 
 #include <bit>
+#include <vk_mem_alloc.h>
 
 namespace Vulkan {
 
@@ -55,6 +58,23 @@ struct ComputeInfo {
     Common::Vec2i src_extent;
 };
 
+struct GuestCopyInfo {
+    Common::Vec2u src_size;
+    Common::Vec2u dst_size;
+    s32 src_offset;
+    u32 dst_base;
+    u32 dst_format;
+};
+
+inline constexpr vk::PushConstantRange GUEST_COPY_PUSH_CONSTANT_RANGE{
+    .stageFlags = vk::ShaderStageFlagBits::eCompute,
+    .offset = 0,
+    .size = sizeof(GuestCopyInfo),
+};
+
+/// Number of texels of each half of the guest copy buffer, enough for a 1024x512 surface
+constexpr u32 GUEST_COPY_TEXELS = 1024 * 512;
+
 inline constexpr vk::PushConstantRange COMPUTE_PUSH_CONSTANT_RANGE{
     .stageFlags = vk::ShaderStageFlagBits::eCompute,
     .offset = 0,
@@ -71,6 +91,10 @@ constexpr std::array<vk::DescriptorSetLayoutBinding, 3> COMPUTE_BUFFER_BINDINGS 
     {0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eCompute},
     {1, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eCompute},
     {2, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+}};
+
+constexpr std::array<vk::DescriptorSetLayoutBinding, 1> GUEST_COPY_BINDINGS = {{
+    {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
 }};
 
 constexpr std::array<vk::DescriptorSetLayoutBinding, 2> TWO_TEXTURES_BINDINGS = {{
@@ -329,6 +353,7 @@ BlitHelper::BlitHelper(const Instance& instance_, Scheduler& scheduler_,
       update_queue{update_queue_}, device{instance.GetDevice()},
       compute_provider{instance, scheduler.GetMasterSemaphore(), COMPUTE_BINDINGS},
       compute_buffer_provider{instance, scheduler.GetMasterSemaphore(), COMPUTE_BUFFER_BINDINGS},
+      guest_copy_provider{instance, scheduler.GetMasterSemaphore(), GUEST_COPY_BINDINGS, 16},
       two_textures_provider{instance, scheduler.GetMasterSemaphore(), TWO_TEXTURES_BINDINGS, 16},
       single_texture_provider{instance, scheduler.GetMasterSemaphore(), SINGLE_TEXTURE_BINDINGS,
                               16},
@@ -338,6 +363,12 @@ BlitHelper::BlitHelper(const Instance& instance_, Scheduler& scheduler_,
           device.createPipelineLayout(PipelineLayoutCreateInfo(&compute_provider.Layout(), true))},
       compute_buffer_pipeline_layout{device.createPipelineLayout(
           PipelineLayoutCreateInfo(&compute_buffer_provider.Layout(), true))},
+      guest_copy_pipeline_layout{device.createPipelineLayout({
+          .setLayoutCount = 1,
+          .pSetLayouts = &guest_copy_provider.Layout(),
+          .pushConstantRangeCount = 1,
+          .pPushConstantRanges = &GUEST_COPY_PUSH_CONSTANT_RANGE,
+      })},
       two_textures_pipeline_layout{
           device.createPipelineLayout(PipelineLayoutCreateInfo(&two_textures_provider.Layout()))},
       single_texture_pipeline_layout{device.createPipelineLayout(
@@ -356,6 +387,8 @@ BlitHelper::BlitHelper(const Instance& instance_, Scheduler& scheduler_,
                                  : VK_NULL_HANDLE},
       depth_to_buffer_comp{Compile(HostShaders::VULKAN_DEPTH_TO_BUFFER_COMP,
                                    vk::ShaderStageFlagBits::eCompute, device)},
+      guest_copy_comp{Compile(HostShaders::VULKAN_GUEST_COPY_COMP,
+                              vk::ShaderStageFlagBits::eCompute, device)},
       blit_depth_stencil_frag{VK_NULL_HANDLE},
       // Texture filtering shader modules
       bicubic_frag{Compile(HostShaders::BICUBIC_FRAG, vk::ShaderStageFlagBits::eFragment, device)},
@@ -378,6 +411,7 @@ BlitHelper::BlitHelper(const Instance& instance_, Scheduler& scheduler_,
               : VK_NULL_HANDLE},
       depth_to_buffer_pipeline{
           MakeComputePipeline(depth_to_buffer_comp, compute_buffer_pipeline_layout)},
+      guest_copy_pipeline{MakeComputePipeline(guest_copy_comp, guest_copy_pipeline_layout)},
       linear_sampler{device.createSampler(SAMPLER_CREATE_INFO<vk::Filter::eLinear>)},
       nearest_sampler{device.createSampler(SAMPLER_CREATE_INFO<vk::Filter::eNearest>)} {
 
@@ -428,18 +462,23 @@ BlitHelper::BlitHelper(const Instance& instance_, Scheduler& scheduler_,
                           "BlitHelper: d24s8_to_rgba8_ms_pipeline");
         }
         SetObjectName(device, depth_to_buffer_pipeline, "BlitHelper: depth_to_buffer_pipeline");
+        SetObjectName(device, guest_copy_pipeline, "BlitHelper: guest_copy_pipeline");
         SetObjectName(device, linear_sampler, "BlitHelper: linear_sampler");
         SetObjectName(device, nearest_sampler, "BlitHelper: nearest_sampler");
     }
 }
 
 BlitHelper::~BlitHelper() {
+    if (guest_copy_buffer) {
+        vmaDestroyBuffer(instance.GetAllocator(), guest_copy_buffer, guest_copy_allocation);
+    }
     for (const auto& [_, pipeline] : filter_pipeline_cache) {
         device.destroyPipeline(pipeline);
     }
     filter_pipeline_cache.clear();
     device.destroyPipelineLayout(compute_pipeline_layout);
     device.destroyPipelineLayout(compute_buffer_pipeline_layout);
+    device.destroyPipelineLayout(guest_copy_pipeline_layout);
     device.destroyPipelineLayout(two_textures_pipeline_layout);
     device.destroyPipelineLayout(single_texture_pipeline_layout);
     device.destroyPipelineLayout(three_textures_pipeline_layout);
@@ -449,6 +488,7 @@ BlitHelper::~BlitHelper() {
         device.destroyShaderModule(d24s8_to_rgba8_ms_comp);
     }
     device.destroyShaderModule(depth_to_buffer_comp);
+    device.destroyShaderModule(guest_copy_comp);
     if (blit_depth_stencil_frag) {
         device.destroyShaderModule(blit_depth_stencil_frag);
     }
@@ -471,6 +511,7 @@ BlitHelper::~BlitHelper() {
     device.destroyRenderPass(xy_renderpass);
     device.destroyRenderPass(lumad_renderpass);
     device.destroyPipeline(depth_to_buffer_pipeline);
+    device.destroyPipeline(guest_copy_pipeline);
     device.destroyPipeline(d24s8_to_rgba8_pipeline);
     if (d24s8_to_rgba8_ms_pipeline) {
         device.destroyPipeline(d24s8_to_rgba8_ms_pipeline);
@@ -836,6 +877,178 @@ bool BlitHelper::DepthToBuffer(Surface& source, vk::Buffer buffer,
                                vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
     });
     return true;
+}
+
+bool BlitHelper::CanCopyGuestMemory(const VideoCore::GuestCopy& copy) {
+    return copy.src_params.width * copy.src_params.height <= GUEST_COPY_TEXELS &&
+           copy.dst_params.width * copy.dst_params.height <= GUEST_COPY_TEXELS;
+}
+
+void BlitHelper::CopyGuestMemory(Surface& source, Surface& dest,
+                                 const VideoCore::GuestCopy& copy) {
+    if (!guest_copy_buffer) {
+        const VkBufferCreateInfo buffer_info = vk::BufferCreateInfo{
+            .size = 2 * GUEST_COPY_TEXELS * sizeof(u32),
+            .usage = vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst |
+                     vk::BufferUsageFlagBits::eStorageBuffer,
+        };
+        const VmaAllocationCreateInfo alloc_info = {
+            .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        };
+        VkBuffer unsafe_buffer{};
+        const VkResult result =
+            vmaCreateBuffer(instance.GetAllocator(), &buffer_info, &alloc_info, &unsafe_buffer,
+                            &guest_copy_allocation, nullptr);
+        if (result != VK_SUCCESS) [[unlikely]] {
+            LOG_CRITICAL(Render_Vulkan, "Failed allocating buffer with error {}", result);
+            UNREACHABLE();
+        }
+        guest_copy_buffer = vk::Buffer{unsafe_buffer};
+    }
+
+    const auto& src_params = copy.src_params;
+    const auto& dst_params = copy.dst_params;
+    const auto src_rect = source.GetSubRect(src_params);
+    const auto dst_rect = dest.GetSubRect(dst_params);
+
+    u32 dst_format = 0; // RGBA8
+    if (dest.pixel_format == PixelFormat::D24) {
+        const auto native = instance.GetTraits(PixelFormat::D24).native;
+        dst_format = native == vk::Format::eX8D24UnormPack32 ? 1 : 2;
+    }
+    const GuestCopyInfo info = {
+        .src_size = {src_params.width, src_params.height},
+        .dst_size = {dst_params.width, dst_params.height},
+        .src_offset = static_cast<s32>(dst_params.addr - src_params.addr),
+        .dst_base = GUEST_COPY_TEXELS,
+        .dst_format = dst_format,
+    };
+
+    const vk::BufferImageCopy src_copy = {
+        .bufferOffset = 0,
+        .bufferRowLength = src_params.width,
+        .bufferImageHeight = src_params.height,
+        .imageSubresource{
+            .aspectMask = source.Aspect(),
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        },
+        .imageOffset = {static_cast<s32>(src_rect.left), static_cast<s32>(src_rect.bottom), 0},
+        .imageExtent = {src_params.width, src_params.height, 1},
+    };
+
+    // The bytes may start and end in the middle of a row of tiles, which takes up to 3 rectangles
+    boost::container::static_vector<vk::BufferImageCopy, 3> dst_copies;
+    const u32 tile_size = dst_params.BytesInPixels(8 * 8);
+    const u32 tiles_per_row = dst_params.width / 8;
+    const u32 end_tile = (copy.end - dst_params.addr) / tile_size;
+    for (u32 tile = (copy.start - dst_params.addr) / tile_size; tile < end_tile;) {
+        const u32 x = tile % tiles_per_row;
+        const bool full_rows = x == 0 && end_tile - tile >= tiles_per_row;
+        const u32 rows = full_rows ? (end_tile - tile) / tiles_per_row : 1;
+        const u32 columns =
+            full_rows ? tiles_per_row : std::min(tiles_per_row - x, end_tile - tile);
+        // Tiled surfaces are stored from the bottom up
+        const u32 y = dst_params.height - (tile / tiles_per_row + rows) * 8;
+        dst_copies.push_back(vk::BufferImageCopy{
+            .bufferOffset = (GUEST_COPY_TEXELS + y * dst_params.width + x * 8) * sizeof(u32),
+            .bufferRowLength = dst_params.width,
+            .bufferImageHeight = dst_params.height,
+            .imageSubresource{
+                .aspectMask = dest.Aspect(),
+                .mipLevel = 0,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+            .imageOffset = {static_cast<s32>(dst_rect.left + x * 8),
+                            static_cast<s32>(dst_rect.bottom + y), 0},
+            .imageExtent = {columns * 8, rows * 8, 1},
+        });
+        tile += rows * columns;
+    }
+
+    const auto descriptor_set = guest_copy_provider.Commit();
+    update_queue.AddBuffer(descriptor_set, 0, guest_copy_buffer, 0, VK_WHOLE_SIZE,
+                           vk::DescriptorType::eStorageBuffer);
+
+    renderpass_cache.EndRendering();
+    scheduler.Record([this, descriptor_set, info, src_copy, dst_copies,
+                      src_image = source.Image(Type::Base), dst_image = dest.Image(Type::Base),
+                      src_aspect = source.Aspect(),
+                      dst_aspect = dest.Aspect()](vk::CommandBuffer cmdbuf) {
+        const auto image_barrier = [](vk::Image image, vk::ImageAspectFlags aspect,
+                                      vk::AccessFlags src_access, vk::AccessFlags dst_access,
+                                      vk::ImageLayout old_layout, vk::ImageLayout new_layout) {
+            return vk::ImageMemoryBarrier{
+                .srcAccessMask = src_access,
+                .dstAccessMask = dst_access,
+                .oldLayout = old_layout,
+                .newLayout = new_layout,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = image,
+                .subresourceRange{
+                    .aspectMask = aspect,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = VK_REMAINING_ARRAY_LAYERS,
+                },
+            };
+        };
+        constexpr vk::AccessFlags any_access =
+            vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+        const std::array pre_barriers = {
+            image_barrier(src_image, src_aspect, vk::AccessFlagBits::eMemoryWrite,
+                          vk::AccessFlagBits::eTransferRead, vk::ImageLayout::eGeneral,
+                          vk::ImageLayout::eTransferSrcOptimal),
+            image_barrier(dst_image, dst_aspect, vk::AccessFlagBits::eMemoryWrite,
+                          vk::AccessFlagBits::eTransferWrite, vk::ImageLayout::eGeneral,
+                          vk::ImageLayout::eTransferDstOptimal),
+        };
+        const std::array post_barriers = {
+            image_barrier(src_image, src_aspect, vk::AccessFlagBits::eNone, any_access,
+                          vk::ImageLayout::eTransferSrcOptimal, vk::ImageLayout::eGeneral),
+            image_barrier(dst_image, dst_aspect, vk::AccessFlagBits::eTransferWrite, any_access,
+                          vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eGeneral),
+        };
+        // Also waits for the previous copy, as they all use the same buffer
+        const vk::MemoryBarrier reuse_barrier = {
+            .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+        };
+        const vk::MemoryBarrier read_barrier = {
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
+        };
+        const vk::MemoryBarrier write_barrier = {
+            .srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+            .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+        };
+
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                               vk::PipelineStageFlagBits::eTransfer, {}, reuse_barrier, {},
+                               pre_barriers);
+        cmdbuf.copyImageToBuffer(src_image, vk::ImageLayout::eTransferSrcOptimal, guest_copy_buffer,
+                                 src_copy);
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                               vk::PipelineStageFlagBits::eComputeShader, {}, read_barrier, {}, {});
+
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eCompute, guest_copy_pipeline_layout, 0,
+                                  descriptor_set, {});
+        cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, guest_copy_pipeline);
+        cmdbuf.pushConstants(guest_copy_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
+                             sizeof(info), &info);
+        cmdbuf.dispatch(info.dst_size.x / 8, info.dst_size.y / 8, 1);
+
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                               vk::PipelineStageFlagBits::eTransfer, {}, write_barrier, {}, {});
+        cmdbuf.copyBufferToImage(guest_copy_buffer, dst_image, vk::ImageLayout::eTransferDstOptimal,
+                                 dst_copies);
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                               vk::PipelineStageFlagBits::eAllCommands, {}, {}, {}, post_barriers);
+    });
 }
 
 void BlitHelper::ResolveTexture(Surface& surface) {

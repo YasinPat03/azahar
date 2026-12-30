@@ -13,11 +13,14 @@
 #include "video_core/rasterizer_cache/pixel_format.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 
+VK_DEFINE_HANDLE(VmaAllocation)
+
 namespace VideoCore {
 struct Extent;
 struct TextureBlit;
 struct TextureCopy;
 struct BufferTextureCopy;
+struct GuestCopy;
 } // namespace VideoCore
 
 namespace Vulkan {
@@ -45,6 +48,12 @@ public:
 
     bool DepthToBuffer(Surface& source, vk::Buffer buffer,
                        const VideoCore::BufferTextureCopy& copy);
+
+    /// Returns true if the copy fits in the buffer used by CopyGuestMemory
+    static bool CanCopyGuestMemory(const VideoCore::GuestCopy& copy);
+
+    /// Copies the bytes shared by two surfaces of different layouts between their base images
+    void CopyGuestMemory(Surface& source, Surface& dest, const VideoCore::GuestCopy& copy);
 
     // Resolve the MSAA texture into the non-msaa base/scaled texture
     void ResolveTexture(Surface& surface);
@@ -93,11 +102,13 @@ private:
 
     DescriptorHeap compute_provider;
     DescriptorHeap compute_buffer_provider;
+    DescriptorHeap guest_copy_provider;
     DescriptorHeap two_textures_provider;
     DescriptorHeap single_texture_provider;
     DescriptorHeap three_textures_provider;
     vk::PipelineLayout compute_pipeline_layout;
     vk::PipelineLayout compute_buffer_pipeline_layout;
+    vk::PipelineLayout guest_copy_pipeline_layout;
     vk::PipelineLayout two_textures_pipeline_layout;
     vk::PipelineLayout single_texture_pipeline_layout;
     vk::PipelineLayout three_textures_pipeline_layout;
@@ -107,6 +118,7 @@ private:
     vk::ShaderModule d24s8_to_rgba8_comp;
     vk::ShaderModule d24s8_to_rgba8_ms_comp;
     vk::ShaderModule depth_to_buffer_comp;
+    vk::ShaderModule guest_copy_comp;
     vk::ShaderModule blit_depth_stencil_frag;
     vk::ShaderModule bicubic_frag;
     vk::ShaderModule scale_force_frag;
@@ -125,7 +137,12 @@ private:
     vk::Pipeline d24s8_to_rgba8_pipeline;
     vk::Pipeline d24s8_to_rgba8_ms_pipeline;
     vk::Pipeline depth_to_buffer_pipeline;
+    vk::Pipeline guest_copy_pipeline;
     std::array<vk::Pipeline, 6> depth_blit_pipeline;
+
+    /// Texels of guest copies, the source ones followed by the converted ones
+    vk::Buffer guest_copy_buffer;
+    VmaAllocation guest_copy_allocation{};
     vk::Sampler linear_sampler;
     vk::Sampler nearest_sampler;
 

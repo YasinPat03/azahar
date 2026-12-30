@@ -1238,6 +1238,11 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
             continue;
         }
 
+        if (ValidateByGuestCopy(surface_id, params)) {
+            notify_validated(params.GetInterval());
+            continue;
+        }
+
         FlushRegion(params.addr, params.size);
         const bool use_custom = use_custom_textures || custom_tex_manager.HasImportedMaterials();
         if (!use_custom || !UploadCustomSurface(surface_id, interval)) {
@@ -1253,6 +1258,63 @@ void RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
         runtime.GenerateMipmaps(surface);
         RecordDebugOp(SurfaceOp::GenerateMipmaps, surface.addr, surface.end, &surface);
     }
+}
+
+template <class T>
+bool RasterizerCache<T>::ValidateByGuestCopy(SurfaceId surface_id, const SurfaceParams& params) {
+    // These need the pixels in guest memory
+    if (use_custom_textures || dump_textures || custom_tex_manager.HasImportedMaterials()) {
+        return false;
+    }
+
+    // Find the only surface that has newer data than guest memory
+    const SurfaceInterval interval = params.GetInterval();
+    SurfaceId src_id{};
+    SurfaceInterval src_interval{};
+    boost::container::small_vector<SurfaceId, 4> fill_ids;
+    for (const auto& [region, owner_id] : RangeFromInterval(dirty_regions, interval)) {
+        if (slot_surfaces[owner_id].type == SurfaceType::Fill) {
+            fill_ids.push_back(owner_id);
+            continue;
+        }
+        if (src_id) {
+            return false;
+        }
+        src_id = owner_id;
+        src_interval = region & interval;
+    }
+    if (!src_id || src_id == surface_id) {
+        return false;
+    }
+
+    Surface& surface = slot_surfaces[surface_id];
+    Surface& src_surface = slot_surfaces[src_id];
+    if (surface.levels != 1 || src_surface.levels != 1 || !surface.is_tiled ||
+        !src_surface.is_tiled) {
+        return false;
+    }
+    const GuestCopy copy = {
+        .src_params = src_surface.FromInterval(src_interval),
+        .dst_params = params,
+        .start = boost::icl::first(src_interval),
+        .end = boost::icl::last_next(src_interval),
+    };
+    const u32 tile_size = params.BytesInPixels(8 * 8);
+    if ((copy.start - params.addr) % tile_size != 0 || (copy.end - params.addr) % tile_size != 0 ||
+        !runtime.CanCopyGuestMemory(src_surface, surface, copy)) {
+        return false;
+    }
+
+    if (src_interval != interval) {
+        // Guest memory has the rest. Fills are written to it without the GPU
+        for (const SurfaceId fill_id : fill_ids) {
+            FlushRegion(params.addr, params.size, fill_id);
+        }
+        UploadSurface(surface, interval);
+    }
+    runtime.CopyGuestMemory(src_surface, surface, copy);
+    RecordDebugOp(SurfaceOp::Reinterpret, copy.start, copy.end, &surface, &src_surface);
+    return true;
 }
 
 template <class T>

@@ -459,6 +459,27 @@ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
     return false;
 }
 
+bool TextureRuntime::CanCopyGuestMemory(const Surface& source, const Surface& dest,
+                                        const VideoCore::GuestCopy& copy) const {
+    // Other formats either lose bits when they are converted or are not known to need this
+    return source.pixel_format == PixelFormat::RGBA8 &&
+           (dest.pixel_format == PixelFormat::RGBA8 || dest.pixel_format == PixelFormat::D24) &&
+           BlitHelper::CanCopyGuestMemory(copy);
+}
+
+void TextureRuntime::CopyGuestMemory(Surface& source, Surface& dest,
+                                     const VideoCore::GuestCopy& copy) {
+    renderpass_cache.EndRendering();
+
+    // Same steps as a download followed by an upload, so that the result is the same
+    if (source.res_scale != 1) {
+        const auto rect = source.GetSubRect(copy.src_params);
+        source.BlitScale({.src_rect = rect * source.res_scale, .dst_rect = rect}, false);
+    }
+    blit_helper.CopyGuestMemory(source, dest, copy);
+    dest.ScaleBase(0, dest.GetSubRect(copy.dst_params));
+}
+
 bool TextureRuntime::ClearTexture(Surface& surface, const VideoCore::TextureClear& clear) {
     renderpass_cache.EndRendering();
 
@@ -1094,16 +1115,20 @@ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
     });
 
     runtime.upload_buffer.Commit(staging.size);
+    ScaleBase(upload.texture_level, upload.texture_rect);
+}
+
+void Surface::ScaleBase(u32 level, Common::Rectangle<u32> rect) {
+    const VideoCore::TextureBlit blit = {
+        .src_level = level,
+        .dst_level = level,
+        .src_rect = rect,
+        .dst_rect = rect * res_scale,
+    };
 
     if (res_scale != 1) {
         ASSERT_MSG(handles[Type::Scaled], "Scaled allocation missing during upload");
 
-        const VideoCore::TextureBlit blit = {
-            .src_level = upload.texture_level,
-            .dst_level = upload.texture_level,
-            .src_rect = upload.texture_rect,
-            .dst_rect = upload.texture_rect * res_scale,
-        };
         if ((type != SurfaceType::Color && type != SurfaceType::Texture) ||
             !runtime.blit_helper.Filter(*this, blit)) {
             BlitScale(blit, true);
@@ -1113,12 +1138,6 @@ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
     if (sample_count != 1) {
         ASSERT_MSG(handles[Type::MultiSampled], "Multisampled allocation missing during upload");
 
-        const VideoCore::TextureBlit blit = {
-            .src_level = upload.texture_level,
-            .dst_level = upload.texture_level,
-            .src_rect = upload.texture_rect,
-            .dst_rect = upload.texture_rect * res_scale,
-        };
         if ((type != SurfaceType::Color && type != SurfaceType::Texture) ||
             !runtime.blit_helper.Filter(*this, blit)) {
             runtime.blit_helper.BlitMultisample(*this, blit);

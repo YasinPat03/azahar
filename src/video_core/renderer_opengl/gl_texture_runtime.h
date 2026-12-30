@@ -77,6 +77,12 @@ public:
     /// Attempts to reinterpret a rectangle of source to another rectangle of dest
     bool Reinterpret(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
 
+    /// Copies the bytes shared by two surfaces of different layouts. Not implemented on OpenGL
+    bool CanCopyGuestMemory(const Surface&, const Surface&, const VideoCore::GuestCopy&) const {
+        return false;
+    }
+    void CopyGuestMemory(Surface&, Surface&, const VideoCore::GuestCopy&) {}
+
     /// Fills the rectangle of the texture with the clear value provided
     void ClearTexture(Surface& surface, const VideoCore::TextureClear& clear);
 
