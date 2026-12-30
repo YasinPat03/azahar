@@ -5,6 +5,7 @@
 #pragma once
 
 #include <mutex>
+#include <optional>
 #include <vector>
 #include "common/common_types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
@@ -13,6 +14,16 @@ namespace Vulkan {
 
 class Instance;
 class Scheduler;
+
+/// A swapchain image that is ready to be written to, once the acquired semaphore has been waited on
+struct AcquiredImage {
+    vk::Image image;
+    vk::Extent2D extent;
+    vk::Semaphore acquired;
+    vk::Semaphore present_ready;
+    u32 index;
+    u32 generation; ///< The image is gone when the swapchain has moved on to another generation
+};
 
 class Swapchain {
 public:
@@ -23,18 +34,26 @@ public:
     /// Creates (or recreates) the swapchain with a given size.
     void Create(u32 width, u32 height, vk::SurfaceKHR surface, bool low_refresh_rate);
 
-    /// Acquires the next image in the swapchain.
-    bool AcquireNextImage();
+    /// Acquires the next image in the swapchain. Returns nothing if it needs to be recreated.
+    std::optional<AcquiredImage> AcquireNextImage();
 
-    /// Presents the current image and move to the next one
-    void Present(vk::Queue queue);
+    /// Presents an acquired image. Returns false if it could not be shown.
+    bool Present(vk::Queue queue, const AcquiredImage& acquired_image);
+
+    bool NeedsRecreation() const {
+        return needs_recreation;
+    }
+
+    u32 GetGeneration() const {
+        return generation;
+    }
 
     vk::SurfaceKHR GetSurface() const {
         return surface;
     }
 
-    vk::Image Image() const {
-        return images[image_index];
+    const std::vector<vk::Image>& Images() const {
+        return images;
     }
 
     vk::SurfaceFormatKHR GetSurfaceFormat() const {
@@ -59,14 +78,6 @@ public:
 
     vk::Extent2D GetExtent() const {
         return extent;
-    }
-
-    [[nodiscard]] vk::Semaphore GetImageAcquiredSemaphore() const {
-        return image_acquired[frame_index];
-    }
-
-    [[nodiscard]] vk::Semaphore GetPresentReadySemaphore() const {
-        return present_ready[image_index];
     }
 
 private:
@@ -103,8 +114,8 @@ private:
     u32 width = 0;
     u32 height = 0;
     u32 image_count = 0;
-    u32 image_index = 0;
-    u32 frame_index = 0;
+    u32 semaphore_index = 0;
+    u32 generation = 0;
     bool needs_recreation = true;
     bool low_refresh_rate;
 };

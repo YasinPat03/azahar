@@ -107,7 +107,12 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
                 emu_window.GetFramebufferLayout().height, surface, low_refresh_rate_},
       graphics_queue{instance.GetGraphicsQueue()},
       present_queue_handle{instance.GetPresentQueue(emu_window.isSecondary())},
-      present_renderpass{CreateRenderpass()}, vsync_enabled{Settings::values.use_vsync.GetValue()},
+      present_renderpass{CreateRenderpass(vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral,
+                                          vk::ImageLayout::eTransferSrcOptimal)},
+      swapchain_renderpass{CreateRenderpass(vk::ImageLayout::eColorAttachmentOptimal,
+                                            vk::ImageLayout::eColorAttachmentOptimal,
+                                            vk::ImageLayout::ePresentSrcKHR)},
+      vsync_enabled{Settings::values.use_vsync.GetValue()},
       blit_supported{
           CanBlitToSwapchain(instance.GetPhysicalDevice(), swapchain.GetSurfaceFormat().format)},
       use_present_thread{Settings::values.async_presentation.GetValue()},
@@ -149,6 +154,8 @@ PresentWindow::PresentWindow(Frontend::EmuWindow& emu_window_, const Instance& i
         }
     }
 
+    CreateSwapchainFramebuffers();
+
     if (use_present_thread) {
         present_thread = std::jthread([this](std::stop_token token) { PresentThread(token); });
     }
@@ -165,7 +172,9 @@ PresentWindow::~PresentWindow() {
         next_surface = vk::SurfaceKHR{};
     }
     device.destroyCommandPool(command_pool);
+    DestroySwapchainFramebuffers();
     device.destroyRenderPass(present_renderpass);
+    device.destroyRenderPass(swapchain_renderpass);
     for (auto& frame : swap_chain) {
         device.destroyImageView(frame.image_view);
         device.destroyFramebuffer(frame.framebuffer);
@@ -282,8 +291,30 @@ Frame* PresentWindow::GetRenderFrame() {
         }
     }
 
-    device.resetFences(frame->present_done);
+    // Frames rendered to the swapchain do not use the fence, but should not run ahead either
+    if (frame->swapchain_tick != 0) {
+        scheduler.Wait(frame->swapchain_tick);
+        frame->swapchain_tick = 0;
+    }
+
     return frame;
+}
+
+bool PresentWindow::TryUseSwapchainImage(Frame* frame, u32 width, u32 height) {
+    if (has_new_surface) {
+        return false;
+    }
+
+    std::scoped_lock lock{queue_mutex};
+    if (!early_image || early_image->extent != vk::Extent2D{width, height}) {
+        return false;
+    }
+
+    frame->swapchain_image = early_image;
+    frame->swapchain_framebuffer = swapchain_framebuffers[early_image->index];
+    early_image.reset();
+    rendering_to_swapchain = true;
+    return true;
 }
 
 bool PresentWindow::IsBacklogged() {
@@ -294,15 +325,20 @@ bool PresentWindow::IsBacklogged() {
 void PresentWindow::Present(Frame* frame) {
     if (!use_present_thread) {
         scheduler.WaitWorker();
-        CopyToSwapchain(frame);
+        rendering_to_swapchain = false;
+        PresentFrame(frame);
         free_queue.push(frame);
+        AcquireEarlyImage();
         return;
     }
 
     scheduler.Record([this, frame](vk::CommandBuffer) {
         std::unique_lock lock{queue_mutex};
         present_queue.push(frame);
-        frame_cv.notify_one();
+        if (frame->swapchain_image) {
+            rendering_to_swapchain = false;
+        }
+        frame_cv.notify_all();
     });
 }
 
@@ -345,12 +381,16 @@ void PresentWindow::PresentThread(std::stop_token token) {
         // lock in WaitPresent is guaranteed to occur after here.
         std::exchange(lock, std::unique_lock{swapchain_mutex});
 
-        CopyToSwapchain(frame);
+        PresentFrame(frame);
 
         // Free the frame for reuse
-        std::scoped_lock fl{free_mutex};
-        free_queue.push(frame);
-        free_cv.notify_one();
+        {
+            std::scoped_lock fl{free_mutex};
+            free_queue.push(frame);
+            free_cv.notify_one();
+        }
+
+        AcquireEarlyImage();
     }
 }
 
@@ -376,29 +416,134 @@ void PresentWindow::NotifySurfaceChanged() {
     }
 
     next_surface = CreateSurface(instance.GetInstance(), emu_window);
+    has_new_surface = true;
     recreate_surface_cv.notify_one();
 #endif
 }
 
-void PresentWindow::CopyToSwapchain(Frame* frame) {
+void PresentWindow::RecreateSwapchain(u32 width, u32 height) {
+#ifdef ANDROID
+    {
+        std::unique_lock lock{recreate_surface_mutex};
+        recreate_surface_cv.wait(lock, [this]() { return surface != next_surface; });
+        surface = next_surface;
+        has_new_surface = false;
+    }
+#endif
+    {
+        // The images are about to be destroyed, so take back the early one or wait until the
+        // commands that render to it have been submitted.
+        std::unique_lock lock{queue_mutex};
+        early_image.reset();
+        frame_cv.wait(lock, [this] { return !rendering_to_swapchain; });
+    }
+    has_early_image = false;
+
+    std::scoped_lock submit_lock{scheduler.submit_mutex};
+    graphics_queue.waitIdle();
+    if (present_queue_handle != graphics_queue) {
+        present_queue_handle.waitIdle();
+    }
+    DestroySwapchainFramebuffers();
+    swapchain.Create(width, height, surface, low_refresh_rate);
+    CreateSwapchainFramebuffers();
+}
+
+void PresentWindow::CreateSwapchainFramebuffers() {
+#ifdef ANDROID
+    if (swapchain.NeedsRecreation()) {
+        return;
+    }
+
+    const vk::Device device = instance.GetDevice();
+    const vk::Extent2D extent = swapchain.GetExtent();
+    for (const vk::Image image : swapchain.Images()) {
+        const vk::ImageViewCreateInfo view_info = {
+            .image = image,
+            .viewType = vk::ImageViewType::e2D,
+            .format = swapchain.GetSurfaceFormat().format,
+            .subresourceRange{
+                .aspectMask = vk::ImageAspectFlagBits::eColor,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        };
+        const vk::ImageView view = swapchain_views.emplace_back(device.createImageView(view_info));
+        const vk::FramebufferCreateInfo framebuffer_info = {
+            .renderPass = swapchain_renderpass,
+            .attachmentCount = 1,
+            .pAttachments = &view,
+            .width = extent.width,
+            .height = extent.height,
+            .layers = 1,
+        };
+        swapchain_framebuffers.push_back(device.createFramebuffer(framebuffer_info));
+    }
+#endif
+}
+
+void PresentWindow::DestroySwapchainFramebuffers() {
+    const vk::Device device = instance.GetDevice();
+    for (const vk::Framebuffer framebuffer : swapchain_framebuffers) {
+        device.destroyFramebuffer(framebuffer);
+    }
+    for (const vk::ImageView view : swapchain_views) {
+        device.destroyImageView(view);
+    }
+    swapchain_framebuffers.clear();
+    swapchain_views.clear();
+}
+
+void PresentWindow::AcquireEarlyImage() {
+#ifdef ANDROID
+    // Holding a single image at most guarantees that a frame that needs a copy can get one too
+    if (has_early_image || has_new_surface) {
+        return;
+    }
+
+    const auto image = swapchain.AcquireNextImage();
+    if (!image) {
+        return;
+    }
+    has_early_image = true;
+
+    std::scoped_lock lock{queue_mutex};
+    early_image = image;
+#endif
+}
+
+void PresentWindow::PresentFrame(Frame* frame) {
     HANDHELD_SCOPE(emu_window.isSecondary() ? "Azahar/secondary present"
                                             : "Azahar/primary present");
-    const auto recreate_swapchain = [&] {
-#ifdef ANDROID
-        {
-            std::unique_lock lock{recreate_surface_mutex};
-            recreate_surface_cv.wait(lock, [this]() { return surface != next_surface; });
-            surface = next_surface;
-        }
-#endif
-        std::scoped_lock submit_lock{scheduler.submit_mutex};
-        graphics_queue.waitIdle();
-        if (present_queue_handle != graphics_queue) {
-            present_queue_handle.waitIdle();
-        }
-        swapchain.Create(frame->width, frame->height, surface, low_refresh_rate);
-    };
+    if (!frame->swapchain_image) {
+        CopyToSwapchain(frame);
+        return;
+    }
 
+    const AcquiredImage image = *frame->swapchain_image;
+    frame->swapchain_image.reset();
+    if (image.generation != swapchain.GetGeneration()) {
+        lost_frame = true;
+        return;
+    }
+    has_early_image = false;
+
+    // Rendering needs the graphics queue, so only keep it from being used if it presents as well
+    std::unique_lock submit_lock{scheduler.submit_mutex, std::defer_lock};
+    std::unique_lock surface_lock{recreate_surface_mutex, std::defer_lock};
+    if (present_queue_handle == graphics_queue) {
+        std::lock(submit_lock, surface_lock);
+    } else {
+        surface_lock.lock();
+    }
+    if (!swapchain.Present(present_queue_handle, image)) {
+        lost_frame = true;
+    }
+}
+
+void PresentWindow::CopyToSwapchain(Frame* frame) {
 #ifndef ANDROID
     const bool use_vsync = Settings::values.use_vsync.GetValue();
     const bool size_changed =
@@ -406,15 +551,27 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
     const bool vsync_changed = vsync_enabled != use_vsync;
     if (vsync_changed || size_changed) [[unlikely]] {
         vsync_enabled = use_vsync;
-        recreate_swapchain();
+        RecreateSwapchain(frame->width, frame->height);
     }
 #endif
 
-    while (!swapchain.AcquireNextImage()) {
-        recreate_swapchain();
+    std::optional<AcquiredImage> image;
+    if (!swapchain.NeedsRecreation() && !has_new_surface) {
+        std::scoped_lock lock{queue_mutex};
+        if (early_image) {
+            image = early_image;
+            early_image.reset();
+            has_early_image = false;
+        }
+    }
+    while (!image) {
+        image = swapchain.AcquireNextImage();
+        if (!image) {
+            RecreateSwapchain(frame->width, frame->height);
+        }
     }
 
-    const vk::Image swapchain_image = swapchain.Image();
+    const vk::Image swapchain_image = image->image;
 
     const vk::CommandBufferBeginInfo begin_info = {
         .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit,
@@ -422,7 +579,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
     const vk::CommandBuffer cmdbuf = frame->cmdbuf;
     cmdbuf.begin(begin_info);
 
-    const vk::Extent2D extent = swapchain.GetExtent();
+    const vk::Extent2D extent = image->extent;
     const std::array pre_barriers{
         vk::ImageMemoryBarrier{
             .srcAccessMask = vk::AccessFlagBits::eNone,
@@ -501,9 +658,7 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
         vk::PipelineStageFlagBits::eAllGraphics,
     };
 
-    const vk::Semaphore present_ready = swapchain.GetPresentReadySemaphore();
-    const vk::Semaphore image_acquired = swapchain.GetImageAcquiredSemaphore();
-    const std::array wait_semaphores = {image_acquired, frame->render_ready};
+    const std::array wait_semaphores = {image->acquired, frame->render_ready};
 
     vk::SubmitInfo submit_info = {
         .waitSemaphoreCount = static_cast<u32>(wait_semaphores.size()),
@@ -512,8 +667,10 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
         .commandBufferCount = 1u,
         .pCommandBuffers = &cmdbuf,
         .signalSemaphoreCount = 1,
-        .pSignalSemaphores = &present_ready,
+        .pSignalSemaphores = &image->present_ready,
     };
+
+    instance.GetDevice().resetFences(frame->present_done);
 
     std::unique_lock submit_lock{scheduler.submit_mutex, std::defer_lock};
     std::unique_lock surface_lock{recreate_surface_mutex, std::defer_lock};
@@ -530,13 +687,17 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
     if (present_queue_handle != graphics_queue) {
         submit_lock.unlock();
     }
-    swapchain.Present(present_queue_handle);
+    if (!swapchain.Present(present_queue_handle, *image)) {
+        lost_frame = true;
+    }
 }
 
-vk::RenderPass PresentWindow::CreateRenderpass() {
+vk::RenderPass PresentWindow::CreateRenderpass(vk::ImageLayout initial_layout,
+                                               vk::ImageLayout layout,
+                                               vk::ImageLayout final_layout) {
     const vk::AttachmentReference color_ref = {
         .attachment = 0,
-        .layout = vk::ImageLayout::eGeneral,
+        .layout = layout,
     };
 
     const vk::SubpassDescription subpass = {
@@ -555,8 +716,8 @@ vk::RenderPass PresentWindow::CreateRenderpass() {
         .storeOp = vk::AttachmentStoreOp::eStore,
         .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
         .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
-        .initialLayout = vk::ImageLayout::eUndefined,
-        .finalLayout = vk::ImageLayout::eTransferSrcOptimal,
+        .initialLayout = initial_layout,
+        .finalLayout = final_layout,
     };
 
     const vk::RenderPassCreateInfo renderpass_info = {

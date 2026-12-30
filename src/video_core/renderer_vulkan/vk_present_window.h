@@ -5,6 +5,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include "common/polyfill_thread.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
@@ -32,6 +33,11 @@ struct Frame {
     vk::Semaphore render_ready;
     vk::Fence present_done;
     vk::CommandBuffer cmdbuf;
+    /// The swapchain image this frame is rendered to. The frame's own image is used if not set.
+    std::optional<AcquiredImage> swapchain_image;
+    vk::Framebuffer swapchain_framebuffer;
+    /// The submission that rendered to the swapchain image, or zero
+    u64 swapchain_tick;
 };
 
 class PresentWindow final {
@@ -49,6 +55,15 @@ public:
     /// Recreates the render frame to match provided parameters.
     void RecreateFrame(Frame* frame, u32 width, u32 height);
 
+    /// Lets the frame render to a swapchain image, if one of this size happens to be available.
+    /// Never waits for one, as presentation can block for as long as the display wants.
+    [[nodiscard]] bool TryUseSwapchainImage(Frame* frame, u32 width, u32 height);
+
+    /// Returns true once after a frame could not be shown, so that it can be rendered again.
+    [[nodiscard]] bool ConsumeLostFrame() {
+        return lost_frame.exchange(false);
+    }
+
     /// Returns true if every frame is still waiting to be shown, so GetRenderFrame would block.
     [[nodiscard]] bool IsBacklogged();
 
@@ -62,6 +77,11 @@ public:
         return present_renderpass;
     }
 
+    /// Compatible with Renderpass(), but renders to a swapchain image
+    [[nodiscard]] vk::RenderPass SwapchainRenderpass() const noexcept {
+        return swapchain_renderpass;
+    }
+
     u32 ImageCount() const noexcept {
         return swapchain.GetImageCount();
     }
@@ -73,9 +93,22 @@ public:
 private:
     void PresentThread(std::stop_token token);
 
+    /// Shows the frame, copying it to a swapchain image first unless it was rendered to one
+    void PresentFrame(Frame* frame);
+
     void CopyToSwapchain(Frame* frame);
 
-    vk::RenderPass CreateRenderpass();
+    /// Acquires an image for a later frame to render to
+    void AcquireEarlyImage();
+
+    void RecreateSwapchain(u32 width, u32 height);
+
+    void CreateSwapchainFramebuffers();
+
+    void DestroySwapchainFramebuffers();
+
+    vk::RenderPass CreateRenderpass(vk::ImageLayout initial_layout, vk::ImageLayout layout,
+                                    vk::ImageLayout final_layout);
 
 private:
     Frontend::EmuWindow& emu_window;
@@ -89,6 +122,9 @@ private:
     vk::Queue graphics_queue;
     vk::Queue present_queue_handle;
     vk::RenderPass present_renderpass;
+    vk::RenderPass swapchain_renderpass;
+    std::vector<vk::ImageView> swapchain_views;
+    std::vector<vk::Framebuffer> swapchain_framebuffers;
     std::vector<Frame> swap_chain;
     std::queue<Frame*> free_queue;
     std::queue<Frame*> present_queue;
@@ -104,6 +140,12 @@ private:
     bool blit_supported;
     bool use_present_thread{true};
     void* last_render_surface{};
+
+    std::optional<AcquiredImage> early_image; ///< Not used by a frame yet, guarded by queue_mutex
+    bool rendering_to_swapchain{};            ///< Until the frame is queued, guarded by queue_mutex
+    bool has_early_image{};                   ///< Until it is presented, only used when presenting
+    std::atomic_bool has_new_surface{};
+    std::atomic_bool lost_frame{};
 };
 
 } // namespace Vulkan

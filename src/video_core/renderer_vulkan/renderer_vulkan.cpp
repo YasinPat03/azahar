@@ -199,10 +199,42 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout& 
                                      sampler);
     }
 
+    vk::RenderPass renderpass = main_present_window.Renderpass();
+    vk::Framebuffer framebuffer = frame->framebuffer;
+    vk::Image swapchain_image{};
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO)
+    if (frame->swapchain_image) {
+        renderpass = main_present_window.SwapchainRenderpass();
+        framebuffer = frame->swapchain_framebuffer;
+        swapchain_image = frame->swapchain_image->image;
+    }
+#endif
+
     renderpass_cache.EndRendering();
-    scheduler.Record([this, layout, frame, present_set,
-                      renderpass = main_present_window.Renderpass(),
+    scheduler.Record([this, layout, framebuffer, swapchain_image, present_set, renderpass,
                       index = current_pipeline](vk::CommandBuffer cmdbuf) {
+        if (swapchain_image) {
+            const vk::ImageMemoryBarrier barrier = {
+                .srcAccessMask = vk::AccessFlagBits::eNone,
+                .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = swapchain_image,
+                .subresourceRange{
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            };
+            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                                   vk::PipelineStageFlagBits::eColorAttachmentOutput, {}, {}, {},
+                                   barrier);
+        }
+
         const vk::Viewport viewport = {
             .x = 0.0f,
             .y = 0.0f,
@@ -224,12 +256,8 @@ void RendererVulkan::PrepareDraw(Frame* frame, const Layout::FramebufferLayout& 
         const vk::PipelineLayout layout{*present_pipeline_layout};
         const vk::RenderPassBeginInfo renderpass_begin_info = {
             .renderPass = renderpass,
-            .framebuffer = frame->framebuffer,
-            .renderArea =
-                vk::Rect2D{
-                    .offset = {0, 0},
-                    .extent = {frame->width, frame->height},
-                },
+            .framebuffer = framebuffer,
+            .renderArea = scissor,
             .clearValueCount = 1,
             .pClearValues = &clear,
         };
@@ -302,13 +330,21 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
     if ((frame_limit == 0 || frame_limit > 100) && window.IsBacklogged()) {
         return;
     }
+    if (window.ConsumeLostFrame()) {
+        force_present[isSecondaryWindow] = true;
+    }
 #endif
     if ((!Settings::values.use_skip_duplicate_frames.GetValue() ||
          Core::PerfStats::game_frames_updated) &&
         HasNewContent(layout)) {
         Frame* frame = window.GetRenderFrame();
 
-        if (layout.width != frame->width || layout.height != frame->height) {
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO)
+        const bool use_swapchain = window.TryUseSwapchainImage(frame, layout.width, layout.height);
+#else
+        constexpr bool use_swapchain = false;
+#endif
+        if (!use_swapchain && (layout.width != frame->width || layout.height != frame->height)) {
             window.WaitPresent();
             scheduler.Finish();
             window.RecreateFrame(frame, layout.width, layout.height);
@@ -319,8 +355,24 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
         clear_color.float32[2] = Settings::values.bg_blue.GetValue();
         clear_color.float32[3] = 1.0f;
 
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO)
+        if (use_swapchain && !screenRendered) {
+            // The display may still be using the image, which must not hold up the game's rendering
+            scheduler.Flush();
+        }
+#endif
+
         DrawScreens(frame, layout, flipped);
-        scheduler.Flush(frame->render_ready);
+#if defined(ANDROID) && !defined(HAVE_LIBRETRO)
+        if (use_swapchain) {
+            scheduler.Flush(frame->swapchain_image->present_ready,
+                            frame->swapchain_image->acquired);
+            frame->swapchain_tick = scheduler.CurrentTick() - 1;
+        } else
+#endif
+        {
+            scheduler.Flush(frame->render_ready);
+        }
         window.Present(frame);
         if ((secondaryWindowEnabled && isSecondaryWindow) || (!secondaryWindowEnabled)) {
             Core::PerfStats::game_frames_updated = false;

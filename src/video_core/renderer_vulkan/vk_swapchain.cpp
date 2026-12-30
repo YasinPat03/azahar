@@ -35,6 +35,7 @@ void Swapchain::Create(u32 width_, u32 height_, vk::SurfaceKHR surface_, bool lo
     surface = surface_;
     low_refresh_rate = low_refresh_rate_;
     needs_recreation = false;
+    generation++;
 
     Destroy();
 
@@ -96,16 +97,17 @@ void Swapchain::Create(u32 width_, u32 height_, vk::SurfaceKHR surface_, bool lo
     RefreshSemaphores();
 }
 
-bool Swapchain::AcquireNextImage() {
+std::optional<AcquiredImage> Swapchain::AcquireNextImage() {
     if (needs_recreation) {
-        return false;
+        return std::nullopt;
     }
 
     MICROPROFILE_SCOPE(Vulkan_Acquire);
     const vk::Device device = instance.GetDevice();
-    const vk::Result result =
-        device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
-                                   image_acquired[frame_index], VK_NULL_HANDLE, &image_index);
+    const vk::Semaphore acquired = image_acquired[semaphore_index];
+    u32 image_index{};
+    const vk::Result result = device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
+                                                         acquired, VK_NULL_HANDLE, &image_index);
 
     switch (result) {
     case vk::Result::eSuccess:
@@ -121,16 +123,28 @@ bool Swapchain::AcquireNextImage() {
         break;
     }
 
-    return !needs_recreation;
+    if (needs_recreation) {
+        return std::nullopt;
+    }
+
+    semaphore_index = (semaphore_index + 1) % image_acquired.size();
+    return AcquiredImage{
+        .image = images[image_index],
+        .extent = extent,
+        .acquired = acquired,
+        .present_ready = present_ready[image_index],
+        .index = image_index,
+        .generation = generation,
+    };
 }
 
-void Swapchain::Present(vk::Queue queue) {
+bool Swapchain::Present(vk::Queue queue, const AcquiredImage& acquired_image) {
     const vk::PresentInfoKHR present_info = {
         .waitSemaphoreCount = 1,
-        .pWaitSemaphores = &present_ready[image_index],
+        .pWaitSemaphores = &acquired_image.present_ready,
         .swapchainCount = 1,
         .pSwapchains = &swapchain,
-        .pImageIndices = &image_index,
+        .pImageIndices = &acquired_image.index,
     };
 
     MICROPROFILE_SCOPE(Vulkan_Present);
@@ -138,16 +152,16 @@ void Swapchain::Present(vk::Queue queue) {
         [[maybe_unused]] vk::Result result = queue.presentKHR(present_info);
     } catch (vk::OutOfDateKHRError&) {
         needs_recreation = true;
-        return;
+        return false;
     } catch (vk::SurfaceLostKHRError&) {
         needs_recreation = true;
-        return;
+        return false;
     } catch (const vk::SystemError& err) {
         LOG_CRITICAL(Render_Vulkan, "Swapchain presentation failed {}", err.what());
         UNREACHABLE();
     }
 
-    frame_index = (frame_index + 1) % image_count;
+    return true;
 }
 
 void Swapchain::FindPresentFormat() {
@@ -283,7 +297,9 @@ void Swapchain::Destroy() {
 
 void Swapchain::RefreshSemaphores() {
     const vk::Device device = instance.GetDevice();
-    image_acquired.resize(image_count);
+    // An image can be acquired early while every frame still has one in flight
+    image_acquired.resize(image_count + 1);
+    semaphore_index = 0;
     present_ready.resize(image_count);
 
     for (vk::Semaphore& semaphore : image_acquired) {
@@ -294,8 +310,10 @@ void Swapchain::RefreshSemaphores() {
     }
 
     if (instance.HasDebuggingToolAttached()) {
-        for (u32 i = 0; i < image_count; ++i) {
+        for (u32 i = 0; i < image_acquired.size(); ++i) {
             SetObjectName(device, image_acquired[i], "Swapchain Semaphore: image_acquired {}", i);
+        }
+        for (u32 i = 0; i < image_count; ++i) {
             SetObjectName(device, present_ready[i], "Swapchain Semaphore: present_ready {}", i);
         }
     }
